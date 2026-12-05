@@ -17,6 +17,34 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+namespace {
+
+bool IsParameterSetNal(const NALUnit& nal) {
+  if (nal.codec == CodecType::kH264) {
+    return nal.nal_type == 7 || nal.nal_type == 8;  // SPS / PPS
+  }
+  return nal.nal_type == 32 || nal.nal_type == 33 ||
+         nal.nal_type == 34;  // VPS / SPS / PPS
+}
+
+// Raw random-access points. HEVC IDR and CRA are both safe: the decoder
+// discards the RASL pictures that precede a CRA when decoding starts there.
+// BLA is omitted because it only appears after stream splicing.
+bool IsRandomAccessNal(const NALUnit& nal) {
+  if (nal.codec == CodecType::kH264) {
+    return nal.nal_type == 5;
+  }
+  return nal.nal_type >= 19 && nal.nal_type <= 21;
+}
+
+qint64 ElapsedMs(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now() - start)
+      .count();
+}
+
+}  // namespace
+
 struct FFmpegDecoder::Impl {
   AVFormatContext* fmtCtx = nullptr;
   AVCodecContext* codecCtx = nullptr;
@@ -200,6 +228,21 @@ void FFmpegDecoder::close() {
   }
 }
 
+void FFmpegDecoder::FlushAfterSeek() {
+  if (!impl_ || !impl_->codecCtx) {
+    return;
+  }
+  avcodec_flush_buffers(impl_->codecCtx);
+  AVFrame* stale = av_frame_alloc();
+  if (!stale) {
+    return;
+  }
+  while (avcodec_receive_frame(impl_->codecCtx, stale) >= 0) {
+    av_frame_unref(stale);
+  }
+  av_frame_free(&stale);
+}
+
 bool FFmpegDecoder::DecodeNextFrame(DecodedFrame& out) {
   return DecodeNextFrame(out, true);
 }
@@ -339,8 +382,16 @@ bool FFmpegDecoder::DecodeKeyframes(std::vector<DecodedFrame>& out,
 }
 
 void FFmpegDecoder::reset() {
-  if (!path_.empty()) {
-    OpenFile(path_, codec_);
+  if (path_.empty()) {
+    return;
+  }
+  std::vector<RawKeyframe> saved;
+  if (impl_) {
+    saved = impl_->raw_keyframes;
+  }
+  OpenFile(path_, codec_);
+  if (impl_) {
+    impl_->raw_keyframes = std::move(saved);
   }
 }
 
@@ -350,15 +401,32 @@ void FFmpegDecoder::SetRawKeyframeIndex(std::vector<RawKeyframe> keyframes) {
   }
 }
 
+std::vector<FFmpegDecoder::RawKeyframe> FFmpegDecoder::BuildRawKeyframeIndex(
+    const std::vector<NALUnit>& nal_units) {
+  std::vector<RawKeyframe> keyframes;
+  int64_t parameter_offset = -1;
+  for (const NALUnit& nal : nal_units) {
+    if (IsParameterSetNal(nal)) {
+      if (parameter_offset < 0) {
+        parameter_offset = (int64_t)nal.offset;
+      }
+    } else if (IsRandomAccessNal(nal) && nal.frame_index >= 0) {
+      keyframes.push_back({nal.frame_index, parameter_offset >= 0
+                                                ? parameter_offset
+                                                : (int64_t)nal.offset});
+      parameter_offset = -1;
+    }
+  }
+  return keyframes;
+}
+
 bool FFmpegDecoder::SeekToFrame(int target_index) {
   last_seek_stats_ = SeekStats();
   if (!impl_ || !impl_->codecCtx || !impl_->fmtCtx) {
     return false;
   }
   if (target_index <= 0) {
-    reset();
-    current_frame_ = 0;
-    return true;
+    return RewindToStart();
   }
   if (target_index == current_frame_) {
     return true;
@@ -388,12 +456,7 @@ bool FFmpegDecoder::SeekToFrame(int target_index) {
       if (keyframe != nullptr &&
           av_seek_frame(impl_->fmtCtx, -1, keyframe->byte_offset,
                         AVSEEK_FLAG_BYTE) >= 0) {
-        avcodec_flush_buffers(impl_->codecCtx);
-        AVFrame* stale = av_frame_alloc();
-        while (avcodec_receive_frame(impl_->codecCtx, stale) >= 0) {
-          av_frame_unref(stale);
-        }
-        av_frame_free(&stale);
+        FlushAfterSeek();
         current_frame_ = keyframe->frame_index;
         last_seek_stats_.used_raw_keyframe = true;
       } else {
@@ -447,8 +510,9 @@ bool FFmpegDecoder::SeekToFrame(int target_index) {
   }
 
   if (seek_attempted || target_index < current_frame_) {
-    reset();
-    current_frame_ = 0;
+    if (!RewindToStart()) {
+      return false;
+    }
   }
 
   // Decode the frames before the target; ShowFrameAt decodes and converts the
@@ -469,6 +533,49 @@ bool FFmpegDecoder::SeekToFrame(int target_index) {
   return true;
 }
 
+bool FFmpegDecoder::RewindToStart() {
+  if (!impl_ || !impl_->fmtCtx || !impl_->codecCtx) {
+    return false;
+  }
+
+  last_seek_stats_ = SeekStats();
+  const auto start = std::chrono::steady_clock::now();
+
+  bool seeked = false;
+  if (impl_->is_raw) {
+    seeked = av_seek_frame(impl_->fmtCtx, -1, 0, AVSEEK_FLAG_BYTE) >= 0;
+  } else if (impl_->video_stream_idx >= 0) {
+    seeked = av_seek_frame(impl_->fmtCtx, impl_->video_stream_idx, 0,
+                           AVSEEK_FLAG_BACKWARD) >= 0;
+  }
+
+  if (seeked) {
+    FlushAfterSeek();
+  } else {
+    // Reopening is the fallback for demuxers that cannot seek to the start.
+    reset();
+    if (!impl_ || !impl_->fmtCtx || !impl_->codecCtx) {
+      return false;
+    }
+  }
+
+  impl_->has_pending = false;
+  impl_->pending = DecodedFrame{};
+  current_frame_ = 0;
+  frame_count_ = 0;
+  last_seek_stats_.rewound = true;
+  last_seek_stats_.seek_io_ms = ElapsedMs(start);
+  return true;
+}
+
+bool FFmpegDecoder::HasFrameIndex() const {
+  return impl_ && !impl_->frame_index.empty();
+}
+
+bool FFmpegDecoder::HasRawKeyframeIndex() const {
+  return impl_ && !impl_->raw_keyframes.empty();
+}
+
 bool FFmpegDecoder::BuildFrameIndex() {
   if (!impl_ || impl_->is_raw || impl_->video_stream_idx < 0) {
     return false;
@@ -478,6 +585,15 @@ bool FFmpegDecoder::BuildFrameIndex() {
   if (!st) {
     return false;
   }
+
+  // Decoding may have read ahead to EOF, so always scan from the start.
+  // Scanning from the current position would produce a partial (and
+  // misaligned) presentation index for backward seeks.
+  if (av_seek_frame(impl_->fmtCtx, impl_->video_stream_idx, 0,
+                    AVSEEK_FLAG_BACKWARD) < 0) {
+    return false;
+  }
+  FlushAfterSeek();
 
   std::vector<Impl::FrameEntry> entries;
   AVPacket* pkt = av_packet_alloc();
@@ -496,7 +612,7 @@ bool FFmpegDecoder::BuildFrameIndex() {
   // Rewind; building the index invalidates the decoder position.
   av_seek_frame(impl_->fmtCtx, impl_->video_stream_idx, 0,
                 AVSEEK_FLAG_BACKWARD);
-  avcodec_flush_buffers(impl_->codecCtx);
+  FlushAfterSeek();
 
   std::sort(entries.begin(), entries.end(),
             [](const Impl::FrameEntry& a, const Impl::FrameEntry& b) {
@@ -545,12 +661,7 @@ bool FFmpegDecoder::SeekByContainer(int target_index) {
     return false;
   }
 
-  avcodec_flush_buffers(impl_->codecCtx);
-  AVFrame* stale = av_frame_alloc();
-  while (avcodec_receive_frame(impl_->codecCtx, stale) >= 0) {
-    av_frame_unref(stale);
-  }
-  av_frame_free(&stale);
+  FlushAfterSeek();
   current_frame_ = 0;
 
   const auto decode_start = std::chrono::steady_clock::now();

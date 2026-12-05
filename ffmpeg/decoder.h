@@ -36,6 +36,9 @@ class FFmpegDecoder {
   bool DecodeNextFrame(DecodedFrame& out, bool convert);
   bool SeekToFrame(int target_index);
   bool SeekByContainer(int target_index);
+  // Seeks back to the first frame without reopening the file, so the raw
+  // keyframe index and the container frame index stay valid.
+  bool RewindToStart();
 
   bool DecodeKeyframes(std::vector<DecodedFrame>& out, int max_frames = 10);
 
@@ -44,9 +47,15 @@ class FFmpegDecoder {
     int64_t byte_offset = 0;
   };
 
+  // Builds the raw Annex B random-access byte-offset index from NAL
+  // metadata. H.264 IDR and HEVC IDR/CRA are used as seek points.
+  static std::vector<RawKeyframe> BuildRawKeyframeIndex(
+      const std::vector<NALUnit>& nal_units);
+
   struct SeekStats {
     bool used_container = false;
     bool used_raw_keyframe = false;
+    bool rewound = false;
     int frames_decoded = 0;
     qint64 seek_io_ms = 0;
     qint64 decode_ms = 0;
@@ -56,6 +65,8 @@ class FFmpegDecoder {
   void SetRawKeyframeIndex(std::vector<RawKeyframe> keyframes);
 
   bool HasTimestamps() const;
+  bool HasFrameIndex() const;
+  bool HasRawKeyframeIndex() const;
   int FrameCount() const { return frame_count_; }
   int width() const { return width_; }
   int height() const { return height_; }
@@ -67,6 +78,9 @@ class FFmpegDecoder {
  private:
   bool ConvertFrame(const AVFrame* frame, DecodedFrame& out);
   bool BuildFrameIndex();
+  // Flushes the codec after a seek and drains frames buffered by threaded
+  // decoders so the next decode starts at the new position.
+  void FlushAfterSeek();
 
   struct Impl;
   Impl* impl_ = nullptr;
