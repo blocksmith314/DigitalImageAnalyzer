@@ -578,6 +578,7 @@ bool MainWindow::LoadFile(const QString& path) {
   // The NAL metadata is enough for the UI; drop resident file pages so a
   // multi-GB stream does not stay pinned in memory.
   parser_.ReleaseMappedPages();
+  raw_annex_b_ = raw_annex_b;
 
   BuildNalList();
   UpdateStats();
@@ -758,27 +759,20 @@ QVariantMap MainWindow::DecodeFrame() {
 
 void MainWindow::StartPlayer() {
   frame_cache_.Clear();
-  display_from_cache_ = false;
+  decoder_stale_ = false;
   auto& stats = analyzer_.stats();
   player_timer_->stop();
   is_playing_ = false;
   play_btn_->setText("Play");
 
   QVariantList raw_keyframes;
-  if (stats.codec == CodecType::kH264 || stats.codec == CodecType::kH265) {
-    int64_t parameter_offset = -1;
-    for (const NALUnit& nal : parser_.NalUnits()) {
-      if (nal.nal_type == 7 || nal.nal_type == 8) {
-        if (parameter_offset < 0) {
-          parameter_offset = (int64_t)nal.offset;
-        }
-      } else if (nal.nal_type == 5 && nal.frame_index >= 0) {
-        raw_keyframes << nal.frame_index
-                      << QVariant::fromValue<qlonglong>(
-                             parameter_offset >= 0 ? parameter_offset
-                                                   : (int64_t)nal.offset);
-        parameter_offset = -1;
-      }
+  if (raw_annex_b_ &&
+      (stats.codec == CodecType::kH264 || stats.codec == CodecType::kH265)) {
+    const auto keyframes =
+        FFmpegDecoder::BuildRawKeyframeIndex(parser_.NalUnits());
+    for (const auto& keyframe : keyframes) {
+      raw_keyframes << keyframe.frame_index
+                    << QVariant::fromValue<qlonglong>(keyframe.byte_offset);
     }
   }
 
@@ -897,6 +891,63 @@ void MainWindow::UpdatePositionLabel() {
   }
 }
 
+void MainWindow::SyncAudioToFrame(int frame_idx) {
+  if (!audio_ || !audio_->HasAudio()) {
+    return;
+  }
+  const double seconds =
+      has_timestamps_ && frame_rate_ > 0.0
+          ? current_pts_
+          : (frame_rate_ > 0.0 ? (double)frame_idx / frame_rate_ : 0.0);
+  audio_->SeekTo(seconds);
+}
+
+void MainWindow::UpdateSeekStats(const QVariantMap& seek_result) {
+  last_seek_stats_.used_container =
+      seek_result.value("used_container").toBool();
+  last_seek_stats_.used_raw_keyframe =
+      seek_result.value("used_raw_keyframe").toBool();
+  last_seek_stats_.rewound = seek_result.value("rewound").toBool();
+  last_seek_stats_.frames_decoded = seek_result.value("frames_decoded").toInt();
+  last_seek_stats_.seek_io_ms = seek_result.value("seek_io_ms").toLongLong();
+  last_seek_stats_.decode_ms = seek_result.value("decode_ms").toLongLong();
+}
+
+bool MainWindow::ResyncDecoderForPlayback() {
+  if (!decoder_stale_) {
+    return true;
+  }
+
+  // The cached frame is already displayed; playback must resume with the
+  // frame after it. SeekToFrame() makes the next DecodeFrame() return the
+  // target, so seek to N+1 (seeking to N could be a no-op and repeat N).
+  const int target = current_frame_index_ + 1;
+  if (target >= total_frames_) {
+    decoder_stale_ = false;
+    return true;
+  }
+
+  QElapsedTimer resync_timer;
+  resync_timer.start();
+  const QVariantMap seek_result = SeekDecoder(target);
+  if (!seek_result.value("ok").toBool()) {
+    return false;
+  }
+  UpdateSeekStats(seek_result);
+  decoder_stale_ = false;
+  has_pending_ = false;
+  SyncAudioToFrame(current_frame_index_);
+  clock_start_pts_ = current_pts_;
+  play_clock_.restart();
+  AppendPerf(
+      QString("resync %1  frame=%2 target=%3 total=%4ms")
+          .arg(QFileInfo(QString::fromStdString(current_path_)).fileName())
+          .arg(current_frame_index_)
+          .arg(target)
+          .arg(resync_timer.elapsed()));
+  return true;
+}
+
 void MainWindow::ShowFrameAt(int idx) {
   if (total_frames_ <= 0) {
     return;
@@ -911,7 +962,10 @@ void MainWindow::ShowFrameAt(int idx) {
       current_frame_index_ = idx;
       current_pts_ = cached->pts_sec;
       ShowFrame(cached->image, idx);
-      display_from_cache_ = true;
+      // The cached image bypassed the decoder, so its position is unknown;
+      // the next decode or playback start must resync it.
+      decoder_stale_ = true;
+      SyncAudioToFrame(idx);
       if (perf_log_enabled_) {
         AppendPerf(
             QString("cache  %1  frame=%2")
@@ -931,27 +985,22 @@ void MainWindow::ShowFrameAt(int idx) {
     perf_timer.start();
   }
 
-  // Decode sequentially when moving forward by one; otherwise seek.
-  // If the previous frame came from the cache, the decoder may be at a
-  // different position; force it to resync before decoding anything new.
-  const bool resync_needed = display_from_cache_;
-  display_from_cache_ = false;
-
+  // Decode sequentially when moving forward by one; otherwise seek. If the
+  // previous frame came from the cache, the decoder is stale even for a
+  // one-frame step, so force a resync.
+  const bool resync_needed = decoder_stale_;
   const bool jump =
       (idx < current_frame_index_ || idx > current_frame_index_ + 1);
-  if (resync_needed || jump) {
+  const bool reposition = resync_needed || jump;
+  decoder_stale_ = false;
+
+  if (reposition) {
     const QVariantMap seek_result = SeekDecoder(idx);
     if (!seek_result.value("ok").toBool()) {
+      decoder_stale_ = resync_needed;
       return;
     }
-    last_seek_stats_.used_container =
-        seek_result.value("used_container").toBool();
-    last_seek_stats_.used_raw_keyframe =
-        seek_result.value("used_raw_keyframe").toBool();
-    last_seek_stats_.frames_decoded =
-        seek_result.value("frames_decoded").toInt();
-    last_seek_stats_.seek_io_ms = seek_result.value("seek_io_ms").toLongLong();
-    last_seek_stats_.decode_ms = seek_result.value("decode_ms").toLongLong();
+    UpdateSeekStats(seek_result);
     if (perf) {
       seek_ms = perf_timer.restart();
     }
@@ -974,11 +1023,11 @@ void MainWindow::ShowFrameAt(int idx) {
   if (perf) {
     const qint64 display_ms = perf_timer.elapsed();
     const auto seek_stats =
-        jump ? last_seek_stats_ : FFmpegDecoder::SeekStats{};
+        reposition ? last_seek_stats_ : FFmpegDecoder::SeekStats{};
     AppendPerf(
         QString("%1 %2  frame=%3 total=%4ms seek=%5 decode=%6 display=%7 "
                 "seek_frames=%8 seek_io=%9ms")
-            .arg(jump ? "seek  " : "step  ")
+            .arg(reposition ? "seek  " : "step  ")
             .arg(QFileInfo(QString::fromStdString(current_path_)).fileName())
             .arg(idx)
             .arg(seek_ms + decode_ms + display_ms)
@@ -989,17 +1038,11 @@ void MainWindow::ShowFrameAt(int idx) {
             .arg(seek_stats.seek_io_ms));
   }
 
-  if (jump) {
+  if (reposition) {
     has_pending_ = false;
     clock_start_pts_ = current_pts_;
     play_clock_.restart();
-    if (audio_ && audio_->HasAudio()) {
-      const double seconds =
-          has_timestamps_ && frame_rate_ > 0.0
-              ? current_pts_
-              : (frame_rate_ > 0.0 ? (double)idx / frame_rate_ : 0.0);
-      audio_->SeekTo(seconds);
-    }
+    SyncAudioToFrame(idx);
   }
 }
 
@@ -1029,6 +1072,10 @@ void MainWindow::OnPlayPause() {
   if (!is_playing_) {
     if (current_frame_index_ >= total_frames_ - 1) {
       ShowFrameAt(0);
+    }
+    if (!ResyncDecoderForPlayback()) {
+      video_label_->setText("Decoder error: cannot resync");
+      return;
     }
     has_pending_ = false;
     clock_start_pts_ = current_pts_;
@@ -1119,6 +1166,13 @@ void MainWindow::OnSeek(int value) {
 
 void MainWindow::OnPlayerTick() {
   if (total_frames_ <= 0) {
+    return;
+  }
+
+  // Defensive: playback should start with a resynced decoder, but keep the
+  // container path correct even if it was started some other way.
+  if (!ResyncDecoderForPlayback()) {
+    StopPlayback();
     return;
   }
 

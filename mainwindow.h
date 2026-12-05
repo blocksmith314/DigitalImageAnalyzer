@@ -83,6 +83,9 @@ class MainWindow : public QMainWindow {
   void StartPlayer();
   void ShowFrame(const QImage& image, int frame_idx);
   void ShowFrameAt(int idx);
+  void SyncAudioToFrame(int frame_idx);
+  bool ResyncDecoderForPlayback();
+  void UpdateSeekStats(const QVariantMap& seek_result);
   void EnterFullscreen();
   void ExitFullscreen();
   void UpdateFullscreenFrame();
@@ -102,6 +105,7 @@ class MainWindow : public QMainWindow {
   DecoderService* decoder_service_ = nullptr;
   QThread decode_thread_;
   bool has_timestamps_ = false;
+  bool raw_annex_b_ = false;
   double duration_sec_ = 0.0;
   FFmpegDecoder::SeekStats last_seek_stats_;
   AudioPlayer* audio_ = nullptr;
@@ -138,7 +142,10 @@ class MainWindow : public QMainWindow {
   QAction* perf_action_ = nullptr;
   bool perf_log_enabled_ = false;
   FrameCache frame_cache_;
-  bool display_from_cache_ = false;
+  // True after a cached frame is shown: the decoder's output position no
+  // longer matches current_frame_index_, so it must be resynced before the
+  // next decode or before playback starts.
+  bool decoder_stale_ = false;
   ProgressMode progress_mode_ = ProgressMode::kFrames;
 
   bool is_playing_ = false;
