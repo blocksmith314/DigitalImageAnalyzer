@@ -29,6 +29,10 @@ class AudioPlayer : public QObject {
   void stop();
   void SeekTo(double seconds);
 
+  // Last position passed to SeekTo(). This is the requested seek position,
+  // not the live playback clock; used for diagnostics and tests.
+  double SeekPositionSec() const { return seek_position_sec_; }
+
  private:
   friend class AudioDevice;
 
@@ -46,6 +50,7 @@ class AudioPlayer : public QObject {
   bool has_audio_ = false;
   bool playing_ = false;
   bool eof_ = false;
+  double seek_position_sec_ = 0.0;
 };
 
 #endif  // DIA_FFMPEG_AUDIO_H_

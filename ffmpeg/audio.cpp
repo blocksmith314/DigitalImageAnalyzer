@@ -80,6 +80,7 @@ void AudioPlayer::close() {
   playing_ = false;
   has_audio_ = false;
   eof_ = false;
+  seek_position_sec_ = 0.0;
   if (sink_) {
     sink_->stop();
     delete sink_;
@@ -152,6 +153,7 @@ void AudioPlayer::SeekTo(double seconds) {
     return;
   }
 
+  seek_position_sec_ = seconds;
   impl_->decoder->SeekTo(seconds);
   {
     QMutexLocker lock(&mutex_);

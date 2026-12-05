@@ -23,6 +23,7 @@
 #include <fstream>
 #include <string>
 
+#include "audio.h"
 #include "bitstreamparser.h"
 #include "framecache.h"
 #include "mainwindow.h"
@@ -73,6 +74,20 @@ QWidget* fullscreenWindow(MainWindow& window) {
     }
   }
   return nullptr;
+}
+
+void enablePerfLog(MainWindow& window) {
+  for (QAction* menu_action : window.menuBar()->actions()) {
+    if (menu_action->menu() == nullptr) {
+      continue;
+    }
+    for (QAction* entry : menu_action->menu()->actions()) {
+      if (entry->text().contains("Performance log")) {
+        entry->setChecked(true);
+      }
+    }
+  }
+  QApplication::processEvents();
 }
 
 }  // namespace
@@ -490,5 +505,91 @@ TEST(MainWindowTest, CacheServesRevisitedFrames) {
   EXPECT_TRUE(log->toPlainText().contains("cache"))
       << log->toPlainText().toStdString();
 
+  QSettings().setValue("perfLogVisible", false);
+}
+
+TEST(MainWindowTest, CacheHitSeeksAudio) {
+  if (!exists(data_path("sample_av.mp4"))) {
+    GTEST_SKIP() << "audio fixture missing";
+  }
+
+  QSettings().setValue("progressMode", 0);
+  MainWindow window;
+  window.show();
+  QApplication::processEvents();
+
+  ASSERT_TRUE(
+      window.LoadFile(QString::fromStdString(data_path("sample_av.mp4"))));
+  QApplication::processEvents();
+
+  auto* audio = window.findChild<AudioPlayer*>();
+  ASSERT_NE(audio, nullptr);
+  ASSERT_TRUE(audio->HasAudio());
+
+  auto* slider = window.findChild<QSlider*>();
+  ASSERT_NE(slider, nullptr);
+  const int mid = qMax(1, slider->maximum() / 2);
+  const int later = qMin(slider->maximum(), mid + 2);
+  ASSERT_GT(later, mid) << "fixture too short";
+
+  slider->setValue(mid);
+  QApplication::processEvents();
+  const double position_at_mid = audio->SeekPositionSec();
+  EXPECT_GT(position_at_mid, 0.0);
+
+  slider->setValue(later);
+  QApplication::processEvents();
+  EXPECT_NE(audio->SeekPositionSec(), position_at_mid);
+
+  // Returning to the cached frame must seek audio back as well.
+  slider->setValue(mid);
+  QApplication::processEvents();
+  EXPECT_DOUBLE_EQ(audio->SeekPositionSec(), position_at_mid);
+}
+
+TEST(MainWindowTest, PlayAfterCacheHitResyncsDecoder) {
+  if (!exists(data_path("sample_720p.mp4"))) {
+    GTEST_SKIP() << "MP4 fixture missing";
+  }
+
+  QSettings().setValue("progressMode", 0);
+  MainWindow window;
+  window.show();
+  QApplication::processEvents();
+  enablePerfLog(window);
+
+  ASSERT_TRUE(
+      window.LoadFile(QString::fromStdString(data_path("sample_720p.mp4"))));
+  QApplication::processEvents();
+
+  auto* slider = window.findChild<QSlider*>();
+  ASSERT_NE(slider, nullptr);
+  ASSERT_GE(slider->maximum(), 3);
+
+  slider->setValue(1);
+  QApplication::processEvents();
+  slider->setValue(3);
+  QApplication::processEvents();
+  slider->setValue(1);  // cache hit: decoder position is now stale
+  QApplication::processEvents();
+
+  auto* log = window.findChild<QPlainTextEdit*>("perfLog");
+  ASSERT_NE(log, nullptr);
+  ASSERT_TRUE(log->toPlainText().contains("cache"))
+      << log->toPlainText().toStdString();
+
+  QPushButton* play = buttonWithText(window, "Play");
+  ASSERT_NE(play, nullptr);
+  play->click();
+  QApplication::processEvents();
+
+  const QString text = log->toPlainText();
+  EXPECT_TRUE(text.contains("resync")) << text.toStdString();
+  EXPECT_TRUE(text.contains("target=2")) << text.toStdString();
+
+  if (QPushButton* pause = buttonWithText(window, "Pause")) {
+    pause->click();
+    QApplication::processEvents();
+  }
   QSettings().setValue("perfLogVisible", false);
 }
