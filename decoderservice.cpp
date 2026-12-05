@@ -55,6 +55,7 @@ QVariantMap DecoderService::Seek(int frame) {
   const FFmpegDecoder::SeekStats stats = decoder_->LastSeekStats();
   result["used_container"] = stats.used_container;
   result["used_raw_keyframe"] = stats.used_raw_keyframe;
+  result["rewound"] = stats.rewound;
   result["frames_decoded"] = stats.frames_decoded;
   result["seek_io_ms"] = (qint64)stats.seek_io_ms;
   result["decode_ms"] = (qint64)stats.decode_ms;
