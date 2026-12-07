@@ -91,3 +91,6 @@ dist/
 
 # vendored third-party sources (fetched on demand)
 third_party/
+
+# personal Claude Code settings
+.claude/settings.local.json
