@@ -980,13 +980,18 @@ void MainWindow::CommitPendingSeek() {
 
 void MainWindow::CancelPendingSeek() {
   // Discard any in-flight async result and restore the frame hidden by a
-  // preview.
+  // preview. The worker may already have moved the decoder, so force the next
+  // display or playback start to resync.
+  const bool had_async = async_seek_pending_;
   ++seek_generation_;
   pending_seek_frame_ = -1;
   seek_dragging_ = false;
   async_seek_pending_ = false;
   async_seek_frame_ = -1;
   resume_after_seek_ = false;
+  if (had_async) {
+    decoder_stale_ = true;
+  }
   HideDecodeIndicator();
   RestoreCurrentFrameFromPreview();
   UpdatePositionLabel();
@@ -996,6 +1001,8 @@ void MainWindow::StartAsyncSeek(int frame_idx, bool resume_after) {
   async_seek_pending_ = true;
   async_seek_frame_ = frame_idx;
   resume_after_seek_ = resume_after;
+  // The worker will move the decoder independently of the displayed frame.
+  decoder_stale_ = true;
   const quint64 generation = ++seek_generation_;
 
   ShowPendingPosition(frame_idx);
@@ -1108,6 +1115,9 @@ void MainWindow::OnAsyncSeekFailed(int frame, quint64 generation,
   async_seek_pending_ = false;
   async_seek_frame_ = -1;
   resume_after_seek_ = false;
+  // The failed seek may still have moved the decoder; keep it stale so the
+  // next display/playback resyncs. Playback stays paused after a failure.
+  decoder_stale_ = true;
   HideDecodeIndicator();
   RestoreCurrentFrameFromPreview();
   UpdatePositionLabel();
