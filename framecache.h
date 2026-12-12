@@ -21,6 +21,8 @@ class FrameCache {
   void SetLimitBytes(std::size_t limit_bytes);
   void Clear();
   const CachedFrame* Find(int index);
+  // Non-mutating lookup: does not update the LRU order or hit/miss counters.
+  const CachedFrame* Peek(int index) const;
   void Insert(int index, const QImage& image, double pts_sec);
 
   std::size_t CurrentBytes() const { return bytes_; }

@@ -260,12 +260,7 @@ void MainWindow::SetupUi() {
     seek_dragging_ = false;
     CommitPendingSeek();
   });
-
-  seek_debounce_timer_ = new QTimer(this);
-  seek_debounce_timer_->setSingleShot(true);
-  seek_debounce_timer_->setInterval(kSeekDebounceMs);
-  connect(seek_debounce_timer_, &QTimer::timeout, this,
-          &MainWindow::CommitPendingSeek);
+  seek_slider_->installEventFilter(this);
 
   frame_info_label_ = new QLabel("Frame: - / -");
   frame_info_label_->setMinimumWidth(80);
@@ -878,6 +873,11 @@ void MainWindow::UpdatePositionLabel() {
   if (!frame_info_label_) {
     return;
   }
+  // Keep the pending target visible while dragging; playback ticks would
+  // otherwise overwrite it until the user releases the slider.
+  if (seek_dragging_ && pending_seek_frame_ >= 0) {
+    return;
+  }
   if (total_frames_ <= 0) {
     frame_info_label_->setText("Frame: - / -");
     return;
@@ -920,34 +920,28 @@ void MainWindow::UpdatePositionLabel() {
 
 void MainWindow::ScheduleSeek(int frame_idx) {
   pending_seek_frame_ = frame_idx;
-  if (seek_debounce_timer_) {
-    seek_debounce_timer_->start();
-  }
-
-  // While playing, let playback continue; the debounced commit repositions it.
-  if (is_playing_) {
-    return;
-  }
-
   HideDecodeIndicator();
-  if (frame_cache_.Find(frame_idx)) {
-    // Cached frames are instant; show them without waiting for the timer.
+
+  // Cached frames are instant to show. During playback the cache path would
+  // fall back to a synchronous decode, so only use it while paused.
+  if (!is_playing_ && frame_cache_.Peek(frame_idx)) {
+    pending_seek_frame_ = -1;
     ShowFrameAt(frame_idx);
     UpdatePositionLabel();
-    pending_seek_frame_ = -1;
-    if (seek_debounce_timer_) {
-      seek_debounce_timer_->stop();
-    }
     return;
   }
 
+  // Feedback is immediate even while playback continues; the decode itself
+  // waits for sliderReleased().
   ShowPendingPosition(frame_idx);
   ShowDecodeIndicator(frame_idx);
 }
 
 void MainWindow::CommitPendingSeek() {
-  if (seek_debounce_timer_) {
-    seek_debounce_timer_->stop();
+  // While the slider is held, only the label/indicator update; decoding now
+  // would freeze the GUI mid-drag.
+  if (seek_dragging_) {
+    return;
   }
   const int target = pending_seek_frame_;
   pending_seek_frame_ = -1;
@@ -960,9 +954,6 @@ void MainWindow::CommitPendingSeek() {
 }
 
 void MainWindow::CancelPendingSeek() {
-  if (seek_debounce_timer_) {
-    seek_debounce_timer_->stop();
-  }
   pending_seek_frame_ = -1;
   seek_dragging_ = false;
   HideDecodeIndicator();
@@ -1509,6 +1500,13 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
       (watched == video_label_ || watched == fullscreen_label_)) {
     ToggleFullscreen();
     return true;
+  }
+  if (watched == seek_slider_ && event->type() == QEvent::FocusOut &&
+      seek_dragging_) {
+    // sliderReleased() can be lost when the window loses focus; commit the
+    // pending target instead of leaving the label/indicator stuck.
+    seek_dragging_ = false;
+    CommitPendingSeek();
   }
   return QMainWindow::eventFilter(watched, event);
 }

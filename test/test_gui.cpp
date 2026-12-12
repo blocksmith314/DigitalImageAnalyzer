@@ -5,6 +5,7 @@
 #include <QDockWidget>
 #include <QDragEnterEvent>
 #include <QDropEvent>
+#include <QFocusEvent>
 #include <QLabel>
 #include <QMenu>
 #include <QMenuBar>
@@ -465,6 +466,67 @@ TEST(FrameCacheTest, EvictsLeastRecentlyUsed) {
   EXPECT_GT(cache.MissCount(), 0u);
 }
 
+TEST(MainWindowTest, SliderValueWithoutPressDecodesImmediately) {
+  if (!exists(data_path("sample_720p.mp4"))) {
+    GTEST_SKIP() << "MP4 fixture missing";
+  }
+
+  QSettings().setValue("progressMode", 0);
+  MainWindow window;
+  window.show();
+  QApplication::processEvents();
+  enablePerfLog(window);
+
+  ASSERT_TRUE(
+      window.LoadFile(QString::fromStdString(data_path("sample_720p.mp4"))));
+  QApplication::processEvents();
+
+  auto* slider = window.findChild<QSlider*>();
+  ASSERT_NE(slider, nullptr);
+  ASSERT_GE(slider->maximum(), 2);
+  auto* log = window.findChild<QPlainTextEdit*>("perfLog");
+  ASSERT_NE(log, nullptr);
+  auto* indicator = window.findChild<QLabel*>("decodeIndicator");
+  ASSERT_NE(indicator, nullptr);
+  QLabel* label = frameLabel(window);
+  ASSERT_NE(label, nullptr);
+  log->clear();
+
+  // Groove clicks and keyboard/wheel changes do not emit sliderPressed, so
+  // they still decode immediately.
+  slider->setValue(2);
+  QApplication::processEvents();
+
+  EXPECT_FALSE(indicator->isVisible());
+  EXPECT_EQ(label->text(), "Frame: 3 / 10");
+  EXPECT_TRUE(log->toPlainText().contains("frame=2"))
+      << log->toPlainText().toStdString();
+
+  QSettings().setValue("perfLogVisible", false);
+}
+
+TEST(FrameCacheTest, PeekDoesNotAffectLruOrStats) {
+  FrameCache cache(900);  // room for two 10x10 RGB32 frames
+  const QImage a(10, 10, QImage::Format_RGB32);
+  const QImage b(10, 10, QImage::Format_RGB32);
+  const QImage c(10, 10, QImage::Format_RGB32);
+
+  cache.Insert(1, a, 0.1);
+  cache.Insert(2, b, 0.2);
+  const std::size_t hits = cache.HitCount();
+  const std::size_t misses = cache.MissCount();
+
+  EXPECT_NE(cache.Peek(1), nullptr);
+  EXPECT_EQ(cache.Peek(3), nullptr);
+  EXPECT_EQ(cache.HitCount(), hits);
+  EXPECT_EQ(cache.MissCount(), misses);
+
+  // Peek(1) must not promote 1, so inserting 3 evicts 1.
+  cache.Insert(3, c, 0.3);
+  EXPECT_EQ(cache.Peek(1), nullptr);
+  EXPECT_NE(cache.Peek(2), nullptr);
+}
+
 TEST(MainWindowTest, CacheServesRevisitedFrames) {
   if (!exists(data_path("output.h264"))) {
     GTEST_SKIP() << "H.264 fixture missing";
@@ -594,7 +656,7 @@ TEST(MainWindowTest, PlayAfterCacheHitResyncsDecoder) {
   QSettings().setValue("perfLogVisible", false);
 }
 
-TEST(MainWindowTest, SeekDragDebouncesAndShowsFeedback) {
+TEST(MainWindowTest, SeekDragShowsFeedbackAndDecodesOnRelease) {
   if (!exists(data_path("sample_720p.mp4"))) {
     GTEST_SKIP() << "MP4 fixture missing";
   }
@@ -646,7 +708,7 @@ TEST(MainWindowTest, SeekDragDebouncesAndShowsFeedback) {
   QSettings().setValue("perfLogVisible", false);
 }
 
-TEST(MainWindowTest, SeekDragDebounceCommitsWhileHeld) {
+TEST(MainWindowTest, SeekDragDoesNotDecodeUntilRelease) {
   if (!exists(data_path("sample_720p.mp4"))) {
     GTEST_SKIP() << "MP4 fixture missing";
   }
@@ -674,15 +736,142 @@ TEST(MainWindowTest, SeekDragDebounceCommitsWhileHeld) {
 
   ASSERT_TRUE(QMetaObject::invokeMethod(slider, "sliderPressed"));
   slider->setValue(2);
-  QTRY_VERIFY_WITH_TIMEOUT(log->toPlainText().contains("frame=2"), 2000);
+  QTest::qWait(200);  // longer than a typical debounce; must not decode
+
+  EXPECT_TRUE(indicator->isVisible());
+  EXPECT_TRUE(label->text().contains("decoding"))
+      << label->text().toStdString();
+  EXPECT_FALSE(log->toPlainText().contains("frame=2"));
+
+  ASSERT_TRUE(QMetaObject::invokeMethod(slider, "sliderReleased"));
+  QApplication::processEvents();
+
+  EXPECT_FALSE(indicator->isVisible());
+  EXPECT_EQ(label->text(), "Frame: 3 / 10");
+  EXPECT_EQ(log->toPlainText().count("frame=2"), 1);
+
+  QSettings().setValue("perfLogVisible", false);
+}
+
+TEST(MainWindowTest, CachedFrameDuringDragSkipsDecode) {
+  if (!exists(data_path("sample_720p.mp4"))) {
+    GTEST_SKIP() << "MP4 fixture missing";
+  }
+
+  QSettings().setValue("progressMode", 0);
+  MainWindow window;
+  window.show();
+  QApplication::processEvents();
+  enablePerfLog(window);
+
+  ASSERT_TRUE(
+      window.LoadFile(QString::fromStdString(data_path("sample_720p.mp4"))));
+  QApplication::processEvents();
+
+  auto* slider = window.findChild<QSlider*>();
+  ASSERT_NE(slider, nullptr);
+  ASSERT_GE(slider->maximum(), 2);
+  auto* log = window.findChild<QPlainTextEdit*>("perfLog");
+  ASSERT_NE(log, nullptr);
+  auto* indicator = window.findChild<QLabel*>("decodeIndicator");
+  ASSERT_NE(indicator, nullptr);
+  QLabel* label = frameLabel(window);
+  ASSERT_NE(label, nullptr);
+
+  slider->setValue(2);  // decode and cache frame 2
+  QApplication::processEvents();
+  slider->setValue(0);  // back to cached frame 0
+  QApplication::processEvents();
+  log->clear();
+
+  ASSERT_TRUE(QMetaObject::invokeMethod(slider, "sliderPressed"));
+  slider->setValue(2);  // cache hit during drag
 
   EXPECT_FALSE(indicator->isVisible());
   EXPECT_EQ(label->text(), "Frame: 3 / 10");
 
-  // Releasing after the debounce already committed must not decode again.
   ASSERT_TRUE(QMetaObject::invokeMethod(slider, "sliderReleased"));
   QApplication::processEvents();
-  EXPECT_EQ(log->toPlainText().count("frame=2"), 1);
+
+  EXPECT_TRUE(log->toPlainText().contains("cache"))
+      << log->toPlainText().toStdString();
+  EXPECT_FALSE(log->toPlainText().contains("seek"))
+      << log->toPlainText().toStdString();
+
+  QSettings().setValue("perfLogVisible", false);
+}
+
+TEST(MainWindowTest, StopCancelsPendingDragSeek) {
+  if (!exists(data_path("sample_720p.mp4"))) {
+    GTEST_SKIP() << "MP4 fixture missing";
+  }
+
+  QSettings().setValue("progressMode", 0);
+  MainWindow window;
+  window.show();
+  QApplication::processEvents();
+
+  ASSERT_TRUE(
+      window.LoadFile(QString::fromStdString(data_path("sample_720p.mp4"))));
+  QApplication::processEvents();
+
+  auto* slider = window.findChild<QSlider*>();
+  ASSERT_NE(slider, nullptr);
+  ASSERT_GE(slider->maximum(), 2);
+  auto* indicator = window.findChild<QLabel*>("decodeIndicator");
+  ASSERT_NE(indicator, nullptr);
+  QLabel* label = frameLabel(window);
+  ASSERT_NE(label, nullptr);
+
+  ASSERT_TRUE(QMetaObject::invokeMethod(slider, "sliderPressed"));
+  slider->setValue(2);
+  EXPECT_TRUE(indicator->isVisible());
+
+  QPushButton* stop = buttonWithText(window, "Stop");
+  ASSERT_NE(stop, nullptr);
+  stop->click();
+  QApplication::processEvents();
+
+  EXPECT_FALSE(indicator->isVisible());
+  EXPECT_EQ(label->text(), "Frame: 1 / 10");
+}
+
+TEST(MainWindowTest, FocusLossCommitsPendingDragSeek) {
+  if (!exists(data_path("sample_720p.mp4"))) {
+    GTEST_SKIP() << "MP4 fixture missing";
+  }
+
+  QSettings().setValue("progressMode", 0);
+  MainWindow window;
+  window.show();
+  QApplication::processEvents();
+  enablePerfLog(window);
+
+  ASSERT_TRUE(
+      window.LoadFile(QString::fromStdString(data_path("sample_720p.mp4"))));
+  QApplication::processEvents();
+
+  auto* slider = window.findChild<QSlider*>();
+  ASSERT_NE(slider, nullptr);
+  ASSERT_GE(slider->maximum(), 2);
+  auto* log = window.findChild<QPlainTextEdit*>("perfLog");
+  ASSERT_NE(log, nullptr);
+  auto* indicator = window.findChild<QLabel*>("decodeIndicator");
+  ASSERT_NE(indicator, nullptr);
+  QLabel* label = frameLabel(window);
+  ASSERT_NE(label, nullptr);
+  log->clear();
+
+  ASSERT_TRUE(QMetaObject::invokeMethod(slider, "sliderPressed"));
+  slider->setValue(2);
+  QFocusEvent focus_out(QEvent::FocusOut);
+  QApplication::sendEvent(slider, &focus_out);
+  QApplication::processEvents();
+
+  EXPECT_FALSE(indicator->isVisible());
+  EXPECT_EQ(label->text(), "Frame: 3 / 10");
+  EXPECT_TRUE(log->toPlainText().contains("frame=2"))
+      << log->toPlainText().toStdString();
 
   QSettings().setValue("perfLogVisible", false);
 }

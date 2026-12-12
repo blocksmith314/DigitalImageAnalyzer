@@ -68,7 +68,6 @@ class MainWindow : public QMainWindow {
   enum class ProgressMode { kFrames, kTime };
 
   static constexpr int MAX_RECENT_FILES = 10;
-  static constexpr int kSeekDebounceMs = 120;
 
   void SetupUi();
   void BuildNalList();
@@ -135,7 +134,6 @@ class MainWindow : public QMainWindow {
   QStringList recent_files_;
 
   QTimer* player_timer_ = nullptr;
-  QTimer* seek_debounce_timer_ = nullptr;
   int pending_seek_frame_ = -1;
   bool seek_dragging_ = false;
   QLabel* decode_indicator_ = nullptr;
