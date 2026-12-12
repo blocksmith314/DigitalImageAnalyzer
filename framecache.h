@@ -23,6 +23,9 @@ class FrameCache {
   const CachedFrame* Find(int index);
   // Non-mutating lookup: does not update the LRU order or hit/miss counters.
   const CachedFrame* Peek(int index) const;
+  // Closest cached frame by display index (ties prefer the lower index).
+  // Non-mutating; used to show a preview while an exact seek is pending.
+  const CachedFrame* Nearest(int index) const;
   void Insert(int index, const QImage& image, double pts_sec);
 
   std::size_t CurrentBytes() const { return bytes_; }

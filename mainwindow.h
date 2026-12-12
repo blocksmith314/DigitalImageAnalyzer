@@ -56,6 +56,9 @@ class MainWindow : public QMainWindow {
   void OnStepForward();
   void OnStepBackward();
   void OnSeek(int value);
+  void OnAsyncFrameReady(int frame, quint64 generation, const QImage& image,
+                         double pts_sec);
+  void OnAsyncSeekFailed(int frame, quint64 generation, const QString& error);
   void ToggleFullscreen();
   void OnPlayerTick();
   void OnSpeedChanged(int index);
@@ -89,15 +92,17 @@ class MainWindow : public QMainWindow {
   void ScheduleSeek(int frame_idx);
   void CommitPendingSeek();
   void CancelPendingSeek();
+  void StartAsyncSeek(int frame_idx, bool resume_after);
+  bool PausePlaybackForSeek();
+  void ShowPreviewFrame(int frame_idx, const QImage& image);
+  void RestoreCurrentFrameFromPreview();
   void ShowPendingPosition(int frame_idx);
   void ShowDecodeIndicator(int frame_idx);
   void HideDecodeIndicator();
-  // Single source of truth for the pending drag-preview state. Extend this
-  // when another preview state is added, so UpdatePositionLabel() stays in
-  // sync with the feedback shown during a drag.
-  bool HasPendingDragSeek() const {
-    return seek_dragging_ && pending_seek_frame_ >= 0;
-  }
+  // Single source of truth for the pending preview state (drag or async).
+  // Extend this when another preview state is added, so UpdatePositionLabel()
+  // stays in sync with the feedback shown while a seek is pending.
+  bool HasPendingSeekPreview() const;
   void EnterFullscreen();
   void ExitFullscreen();
   void UpdateFullscreenFrame();
@@ -144,6 +149,14 @@ class MainWindow : public QMainWindow {
   // discards it; only sliderReleased() commits it.
   int pending_seek_frame_ = -1;
   bool seek_dragging_ = false;
+  // Async exact seek state. Only the result matching seek_generation_ is
+  // applied; older results are discarded.
+  quint64 seek_generation_ = 0;
+  bool async_seek_pending_ = false;
+  int async_seek_frame_ = -1;
+  bool resume_after_seek_ = false;
+  bool preview_shown_ = false;
+  QElapsedTimer async_seek_timer_;
   QLabel* decode_indicator_ = nullptr;
   QPushButton* play_btn_ = nullptr;
   QPushButton* stop_btn_ = nullptr;
