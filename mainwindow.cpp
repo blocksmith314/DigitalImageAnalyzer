@@ -856,7 +856,6 @@ void MainWindow::ShowFrame(const QImage& image, int frame_idx) {
   if (image.isNull()) {
     return;
   }
-  preview_shown_ = false;
   current_image_ = image;
   frame_cache_.Insert(frame_idx, image, current_pts_);
   QSize target = video_size_.isValid() ? video_size_ : video_label_->size();
@@ -874,7 +873,7 @@ void MainWindow::ShowFrame(const QImage& image, int frame_idx) {
   }
 }
 
-bool MainWindow::HasPendingSeekPreview() const {
+bool MainWindow::HasPendingSeek() const {
   return (seek_dragging_ && pending_seek_frame_ >= 0) || async_seek_pending_;
 }
 
@@ -884,7 +883,7 @@ void MainWindow::UpdatePositionLabel() {
   }
   // Keep the pending target visible while a seek is staged; playback ticks
   // would otherwise overwrite it until the exact frame arrives.
-  if (HasPendingSeekPreview()) {
+  if (HasPendingSeek()) {
     return;
   }
   if (total_frames_ <= 0) {
@@ -944,11 +943,6 @@ void MainWindow::ScheduleSeek(int frame_idx) {
   // waits for sliderReleased().
   ShowPendingPosition(frame_idx);
   ShowDecodeIndicator(frame_idx);
-  if (!is_playing_) {
-    if (const CachedFrame* preview = frame_cache_.Nearest(frame_idx)) {
-      ShowPreviewFrame(preview->index, preview->image);
-    }
-  }
 }
 
 void MainWindow::CommitPendingSeek() {
@@ -979,9 +973,8 @@ void MainWindow::CommitPendingSeek() {
 }
 
 void MainWindow::CancelPendingSeek() {
-  // Discard any in-flight async result and restore the frame hidden by a
-  // preview. The worker may already have moved the decoder, so force the next
-  // display or playback start to resync.
+  // Discard any in-flight async result. The worker may already have moved the
+  // decoder, so force the next display or playback start to resync.
   const bool had_async = async_seek_pending_;
   ++seek_generation_;
   pending_seek_frame_ = -1;
@@ -993,7 +986,6 @@ void MainWindow::CancelPendingSeek() {
     decoder_stale_ = true;
   }
   HideDecodeIndicator();
-  RestoreCurrentFrameFromPreview();
   UpdatePositionLabel();
 }
 
@@ -1007,11 +999,6 @@ void MainWindow::StartAsyncSeek(int frame_idx, bool resume_after) {
 
   ShowPendingPosition(frame_idx);
   ShowDecodeIndicator(frame_idx);
-  if (const CachedFrame* preview = frame_cache_.Peek(frame_idx)) {
-    ShowPreviewFrame(frame_idx, preview->image);
-  } else if (const CachedFrame* nearest = frame_cache_.Nearest(frame_idx)) {
-    ShowPreviewFrame(nearest->index, nearest->image);
-  }
 
   async_seek_timer_.start();
   if (!decoder_service_) {
@@ -1043,32 +1030,6 @@ bool MainWindow::PausePlaybackForSeek() {
     audio_->pause();
   }
   return true;
-}
-
-void MainWindow::ShowPreviewFrame(int frame_idx, const QImage& image) {
-  if (image.isNull() || !video_label_) {
-    return;
-  }
-  const QSize target =
-      video_size_.isValid() ? video_size_ : video_label_->size();
-  video_label_->setPixmap(QPixmap::fromImage(
-      image.scaled(target, Qt::KeepAspectRatio, Qt::SmoothTransformation)));
-  preview_shown_ = true;
-  if (perf_log_enabled_) {
-    AppendPerf(
-        QString("preview %1  frame=%2")
-            .arg(QFileInfo(QString::fromStdString(current_path_)).fileName())
-            .arg(frame_idx));
-  }
-}
-
-void MainWindow::RestoreCurrentFrameFromPreview() {
-  if (preview_shown_ && !current_image_.isNull() && current_frame_index_ >= 0) {
-    preview_shown_ = false;
-    ShowFrame(current_image_, current_frame_index_);
-  } else {
-    preview_shown_ = false;
-  }
 }
 
 void MainWindow::OnAsyncFrameReady(int frame, quint64 generation,
@@ -1119,7 +1080,6 @@ void MainWindow::OnAsyncSeekFailed(int frame, quint64 generation,
   // next display/playback resyncs. Playback stays paused after a failure.
   decoder_stale_ = true;
   HideDecodeIndicator();
-  RestoreCurrentFrameFromPreview();
   UpdatePositionLabel();
   if (frame_info_label_) {
     frame_info_label_->setText(QString("Seek failed: frame %1").arg(frame + 1));
