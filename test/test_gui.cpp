@@ -536,21 +536,6 @@ TEST(FrameCacheTest, PeekDoesNotAffectLruOrStats) {
   EXPECT_NE(cache.Peek(2), nullptr);
 }
 
-TEST(FrameCacheTest, NearestReturnsClosest) {
-  FrameCache cache(2000);  // room for three 10x10 RGB32 frames
-  const QImage image(10, 10, QImage::Format_RGB32);
-  cache.Insert(10, image, 0.1);
-  cache.Insert(20, image, 0.2);
-  cache.Insert(30, image, 0.3);
-
-  ASSERT_NE(cache.Nearest(16), nullptr);
-  EXPECT_EQ(cache.Nearest(16)->index, 20);
-  ASSERT_NE(cache.Nearest(15), nullptr);
-  EXPECT_EQ(cache.Nearest(15)->index, 10);  // tie prefers the lower index
-  ASSERT_NE(cache.Nearest(100), nullptr);
-  EXPECT_EQ(cache.Nearest(100)->index, 30);
-}
-
 TEST(MainWindowTest, CacheServesRevisitedFrames) {
   if (!exists(data_path("output.h264"))) {
     GTEST_SKIP() << "H.264 fixture missing";
@@ -881,7 +866,7 @@ TEST(MainWindowTest, AsyncSeekDiscardsStaleResults) {
   QSettings().setValue("perfLogVisible", false);
 }
 
-TEST(MainWindowTest, AsyncSeekShowsNearestCachePreview) {
+TEST(MainWindowTest, AsyncSeekKeepsCurrentImageUntilExact) {
   if (!exists(data_path("sample_720p.mp4"))) {
     GTEST_SKIP() << "MP4 fixture missing";
   }
@@ -890,7 +875,6 @@ TEST(MainWindowTest, AsyncSeekShowsNearestCachePreview) {
   MainWindow window;
   window.show();
   QApplication::processEvents();
-  enablePerfLog(window);
 
   ASSERT_TRUE(
       window.LoadFile(QString::fromStdString(data_path("sample_720p.mp4"))));
@@ -898,35 +882,40 @@ TEST(MainWindowTest, AsyncSeekShowsNearestCachePreview) {
 
   auto* slider = window.findChild<QSlider*>();
   ASSERT_NE(slider, nullptr);
-  ASSERT_GE(slider->maximum(), 3);
-  auto* log = window.findChild<QPlainTextEdit*>("perfLog");
-  ASSERT_NE(log, nullptr);
+  ASSERT_GE(slider->maximum(), 8);
   auto* indicator = window.findChild<QLabel*>("decodeIndicator");
   ASSERT_NE(indicator, nullptr);
   QLabel* label = frameLabel(window);
   ASSERT_NE(label, nullptr);
+  QLabel* video = videoLabel(window);
+  ASSERT_NE(video, nullptr);
 
-  slider->setValue(2);  // decode and cache frame 2
-  QApplication::processEvents();
-  slider->setValue(0);  // back to cached frame 0
-  QApplication::processEvents();
-  log->clear();
+  const QImage before = video->pixmap().toImage();
+  ASSERT_FALSE(before.isNull());
 
   ASSERT_TRUE(QMetaObject::invokeMethod(slider, "sliderPressed"));
-  slider->setValue(3);  // not cached; nearest cached frame is 2
+  slider->setValue(8);
 
+  // While dragging: only the label/overlay change, the image does not.
   EXPECT_TRUE(indicator->isVisible());
   EXPECT_TRUE(label->text().contains("decoding"))
       << label->text().toStdString();
-  const QString preview_text = log->toPlainText();
-  EXPECT_TRUE(preview_text.contains("preview")) << preview_text.toStdString();
-  EXPECT_TRUE(preview_text.contains("frame=2")) << preview_text.toStdString();
+  EXPECT_EQ(video->pixmap().toImage(), before);
 
   ASSERT_TRUE(QMetaObject::invokeMethod(slider, "sliderReleased"));
-  QTRY_VERIFY_WITH_TIMEOUT(
-      label->text() == "Frame: 4 / 10" && !indicator->isVisible(), 5000);
 
-  QSettings().setValue("perfLogVisible", false);
+  // The async result is queued, not applied synchronously; the image must
+  // still be unchanged immediately after release.
+  EXPECT_TRUE(indicator->isVisible());
+  EXPECT_TRUE(label->text().contains("decoding"))
+      << label->text().toStdString();
+  // No approximate preview: keep showing the current frame until the exact
+  // target has been decoded.
+  EXPECT_EQ(video->pixmap().toImage(), before);
+
+  QTRY_VERIFY_WITH_TIMEOUT(
+      label->text() == "Frame: 9 / 10" && !indicator->isVisible(), 5000);
+  EXPECT_NE(video->pixmap().toImage(), before);
 }
 
 TEST(MainWindowTest, AsyncSeekCanceledByStop) {
@@ -1048,9 +1037,9 @@ TEST(MainWindowTest, AsyncSeekUpdatesAudioOnExactFrame) {
   slider->setValue(2);
   ASSERT_TRUE(QMetaObject::invokeMethod(slider, "sliderReleased"));
 
-  // Previews and the pending label must not move audio; only the exact frame
-  // does. No event loop runs between the release and this assertion, so the
-  // queued exact frame cannot have been applied yet.
+  // The pending seek must not move audio; only the exact frame does. No event
+  // loop runs between the release and this assertion, so the queued exact
+  // frame cannot have been applied yet.
   EXPECT_EQ(audio->SeekPositionSec(), 0.0);
   QTRY_VERIFY_WITH_TIMEOUT(
       label->text() == QString("Frame: 3 / %1").arg(total) &&

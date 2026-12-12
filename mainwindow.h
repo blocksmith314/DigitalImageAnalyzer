@@ -94,15 +94,14 @@ class MainWindow : public QMainWindow {
   void CancelPendingSeek();
   void StartAsyncSeek(int frame_idx, bool resume_after);
   bool PausePlaybackForSeek();
-  void ShowPreviewFrame(int frame_idx, const QImage& image);
-  void RestoreCurrentFrameFromPreview();
   void ShowPendingPosition(int frame_idx);
   void ShowDecodeIndicator(int frame_idx);
   void HideDecodeIndicator();
-  // Single source of truth for the pending preview state (drag or async).
-  // Extend this when another preview state is added, so UpdatePositionLabel()
-  // stays in sync with the feedback shown while a seek is pending.
-  bool HasPendingSeekPreview() const;
+  // Single source of truth for the pending seek state (drag or async).
+  // Extend this when another pending-seek state is added, so
+  // UpdatePositionLabel() stays in sync with the feedback shown while a seek
+  // is pending.
+  bool HasPendingSeek() const;
   void EnterFullscreen();
   void ExitFullscreen();
   void UpdateFullscreenFrame();
@@ -155,7 +154,6 @@ class MainWindow : public QMainWindow {
   bool async_seek_pending_ = false;
   int async_seek_frame_ = -1;
   bool resume_after_seek_ = false;
-  bool preview_shown_ = false;
   QElapsedTimer async_seek_timer_;
   QLabel* decode_indicator_ = nullptr;
   QPushButton* play_btn_ = nullptr;

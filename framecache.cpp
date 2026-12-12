@@ -1,6 +1,5 @@
 #include "framecache.h"
 
-#include <cstdlib>
 #include <utility>
 
 FrameCache::FrameCache(std::size_t limit_bytes) : limit_bytes_(limit_bytes) {}
@@ -32,20 +31,6 @@ const CachedFrame* FrameCache::Find(int index) {
 const CachedFrame* FrameCache::Peek(int index) const {
   const auto it = entries_.constFind(index);
   return it == entries_.constEnd() ? nullptr : &it->frame;
-}
-
-const CachedFrame* FrameCache::Nearest(int index) const {
-  const CachedFrame* best = nullptr;
-  int best_distance = 0;
-  for (auto it = entries_.constBegin(); it != entries_.constEnd(); ++it) {
-    const int distance = std::abs(it.key() - index);
-    if (best == nullptr || distance < best_distance ||
-        (distance == best_distance && it.key() < best->index)) {
-      best = &it.value().frame;
-      best_distance = distance;
-    }
-  }
-  return best;
 }
 
 void FrameCache::Insert(int index, const QImage& image, double pts_sec) {
