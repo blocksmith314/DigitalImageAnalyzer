@@ -78,6 +78,10 @@ MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent), parser_(CodecType::kH264) {
   decoder_service_ = new DecoderService();
   decoder_service_->moveToThread(&decode_thread_);
+  connect(decoder_service_, &DecoderService::FrameReady, this,
+          &MainWindow::OnAsyncFrameReady);
+  connect(decoder_service_, &DecoderService::SeekFailed, this,
+          &MainWindow::OnAsyncSeekFailed);
   connect(&decode_thread_, &QThread::finished, decoder_service_,
           &QObject::deleteLater);
   decode_thread_.start();
@@ -852,6 +856,7 @@ void MainWindow::ShowFrame(const QImage& image, int frame_idx) {
   if (image.isNull()) {
     return;
   }
+  preview_shown_ = false;
   current_image_ = image;
   frame_cache_.Insert(frame_idx, image, current_pts_);
   QSize target = video_size_.isValid() ? video_size_ : video_label_->size();
@@ -869,13 +874,17 @@ void MainWindow::ShowFrame(const QImage& image, int frame_idx) {
   }
 }
 
+bool MainWindow::HasPendingSeekPreview() const {
+  return (seek_dragging_ && pending_seek_frame_ >= 0) || async_seek_pending_;
+}
+
 void MainWindow::UpdatePositionLabel() {
   if (!frame_info_label_) {
     return;
   }
-  // Keep the pending target visible while dragging; playback ticks would
-  // otherwise overwrite it until the user releases the slider.
-  if (HasPendingDragSeek()) {
+  // Keep the pending target visible while a seek is staged; playback ticks
+  // would otherwise overwrite it until the exact frame arrives.
+  if (HasPendingSeekPreview()) {
     return;
   }
   if (total_frames_ <= 0) {
@@ -935,6 +944,11 @@ void MainWindow::ScheduleSeek(int frame_idx) {
   // waits for sliderReleased().
   ShowPendingPosition(frame_idx);
   ShowDecodeIndicator(frame_idx);
+  if (!is_playing_) {
+    if (const CachedFrame* preview = frame_cache_.Nearest(frame_idx)) {
+      ShowPreviewFrame(preview->index, preview->image);
+    }
+  }
 }
 
 void MainWindow::CommitPendingSeek() {
@@ -945,19 +959,178 @@ void MainWindow::CommitPendingSeek() {
   }
   const int target = pending_seek_frame_;
   pending_seek_frame_ = -1;
-  if (target >= 0 && total_frames_ > 0) {
-    ShowFrameAt(target);
+  if (target < 0 || total_frames_ <= 0) {
+    HideDecodeIndicator();
+    UpdatePositionLabel();
+    return;
   }
-  HideDecodeIndicator();
-  // Restore the exact position label when the seek was a no-op or failed.
-  UpdatePositionLabel();
+
+  // Cached frames are instant while paused and leave the decoder untouched.
+  if (!is_playing_ && frame_cache_.Peek(target)) {
+    ShowFrameAt(target);
+    HideDecodeIndicator();
+    UpdatePositionLabel();
+    return;
+  }
+
+  const bool was_playing = PausePlaybackForSeek();
+  const bool resume_after = was_playing && target < total_frames_ - 1;
+  StartAsyncSeek(target, resume_after);
 }
 
 void MainWindow::CancelPendingSeek() {
+  // Discard any in-flight async result and restore the frame hidden by a
+  // preview. The worker may already have moved the decoder, so force the next
+  // display or playback start to resync.
+  const bool had_async = async_seek_pending_;
+  ++seek_generation_;
   pending_seek_frame_ = -1;
   seek_dragging_ = false;
+  async_seek_pending_ = false;
+  async_seek_frame_ = -1;
+  resume_after_seek_ = false;
+  if (had_async) {
+    decoder_stale_ = true;
+  }
+  HideDecodeIndicator();
+  RestoreCurrentFrameFromPreview();
+  UpdatePositionLabel();
+}
+
+void MainWindow::StartAsyncSeek(int frame_idx, bool resume_after) {
+  async_seek_pending_ = true;
+  async_seek_frame_ = frame_idx;
+  resume_after_seek_ = resume_after;
+  // The worker will move the decoder independently of the displayed frame.
+  decoder_stale_ = true;
+  const quint64 generation = ++seek_generation_;
+
+  ShowPendingPosition(frame_idx);
+  ShowDecodeIndicator(frame_idx);
+  if (const CachedFrame* preview = frame_cache_.Peek(frame_idx)) {
+    ShowPreviewFrame(frame_idx, preview->image);
+  } else if (const CachedFrame* nearest = frame_cache_.Nearest(frame_idx)) {
+    ShowPreviewFrame(nearest->index, nearest->image);
+  }
+
+  async_seek_timer_.start();
+  if (!decoder_service_) {
+    OnAsyncSeekFailed(frame_idx, generation,
+                      QStringLiteral("No decoder service"));
+    return;
+  }
+  const bool invoked = QMetaObject::invokeMethod(
+      decoder_service_,
+      [service = decoder_service_, frame_idx, generation]() {
+        service->RequestSeek(frame_idx, generation);
+      },
+      Qt::QueuedConnection);
+  if (!invoked) {
+    OnAsyncSeekFailed(frame_idx, generation,
+                      QStringLiteral("Cannot request seek"));
+  }
+}
+
+bool MainWindow::PausePlaybackForSeek() {
+  if (!is_playing_) {
+    return false;
+  }
+  player_timer_->stop();
+  is_playing_ = false;
+  play_btn_->setText("Play");
+  has_pending_ = false;
+  if (audio_) {
+    audio_->pause();
+  }
+  return true;
+}
+
+void MainWindow::ShowPreviewFrame(int frame_idx, const QImage& image) {
+  if (image.isNull() || !video_label_) {
+    return;
+  }
+  const QSize target =
+      video_size_.isValid() ? video_size_ : video_label_->size();
+  video_label_->setPixmap(QPixmap::fromImage(
+      image.scaled(target, Qt::KeepAspectRatio, Qt::SmoothTransformation)));
+  preview_shown_ = true;
+  if (perf_log_enabled_) {
+    AppendPerf(
+        QString("preview %1  frame=%2")
+            .arg(QFileInfo(QString::fromStdString(current_path_)).fileName())
+            .arg(frame_idx));
+  }
+}
+
+void MainWindow::RestoreCurrentFrameFromPreview() {
+  if (preview_shown_ && !current_image_.isNull() && current_frame_index_ >= 0) {
+    preview_shown_ = false;
+    ShowFrame(current_image_, current_frame_index_);
+  } else {
+    preview_shown_ = false;
+  }
+}
+
+void MainWindow::OnAsyncFrameReady(int frame, quint64 generation,
+                                   const QImage& image, double pts_sec) {
+  if (!async_seek_pending_ || generation != seek_generation_ ||
+      frame != async_seek_frame_) {
+    return;
+  }
+  if (image.isNull()) {
+    OnAsyncSeekFailed(frame, generation, QStringLiteral("Empty frame"));
+    return;
+  }
+
+  async_seek_pending_ = false;
+  async_seek_frame_ = -1;
+  current_frame_index_ = frame;
+  current_pts_ = pts_sec;
+  decoder_stale_ = false;
+  ShowFrame(image, frame);
   HideDecodeIndicator();
   UpdatePositionLabel();
+  SyncAudioToFrame(frame);
+  if (perf_log_enabled_) {
+    AppendPerf(
+        QString("async  %1  frame=%2 total=%3ms")
+            .arg(QFileInfo(QString::fromStdString(current_path_)).fileName())
+            .arg(frame)
+            .arg(async_seek_timer_.elapsed()));
+  }
+
+  const bool resume = resume_after_seek_;
+  resume_after_seek_ = false;
+  if (resume) {
+    OnPlayPause();
+  }
+}
+
+void MainWindow::OnAsyncSeekFailed(int frame, quint64 generation,
+                                   const QString& error) {
+  if (!async_seek_pending_ || generation != seek_generation_ ||
+      frame != async_seek_frame_) {
+    return;
+  }
+  async_seek_pending_ = false;
+  async_seek_frame_ = -1;
+  resume_after_seek_ = false;
+  // The failed seek may still have moved the decoder; keep it stale so the
+  // next display/playback resyncs. Playback stays paused after a failure.
+  decoder_stale_ = true;
+  HideDecodeIndicator();
+  RestoreCurrentFrameFromPreview();
+  UpdatePositionLabel();
+  if (frame_info_label_) {
+    frame_info_label_->setText(QString("Seek failed: frame %1").arg(frame + 1));
+  }
+  if (perf_log_enabled_) {
+    AppendPerf(
+        QString("async  %1  frame=%2 failed=%3")
+            .arg(QFileInfo(QString::fromStdString(current_path_)).fileName())
+            .arg(frame)
+            .arg(error));
+  }
 }
 
 void MainWindow::ShowPendingPosition(int frame_idx) {
@@ -1062,6 +1235,10 @@ bool MainWindow::ResyncDecoderForPlayback() {
 void MainWindow::ShowFrameAt(int idx) {
   if (total_frames_ <= 0) {
     return;
+  }
+  // A synchronous display supersedes any in-flight async seek.
+  if (async_seek_pending_) {
+    CancelPendingSeek();
   }
   idx = qBound(0, idx, total_frames_ - 1);
   if (idx == current_frame_index_) {
@@ -1286,6 +1463,10 @@ void MainWindow::OnSeek(int value) {
 
 void MainWindow::OnPlayerTick() {
   if (total_frames_ <= 0) {
+    return;
+  }
+  // Playback is paused while an async seek owns the decoder.
+  if (async_seek_pending_) {
     return;
   }
 

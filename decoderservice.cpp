@@ -78,3 +78,32 @@ QVariantMap DecoderService::DecodeNext() {
   result["pts"] = frame.pts_sec;
   return result;
 }
+
+void DecoderService::RequestSeek(int frame, quint64 generation) {
+  if (!decoder_) {
+    emit SeekFailed(frame, generation, QStringLiteral("No decoder"));
+    return;
+  }
+
+  QString error;
+  if (!decoder_->SeekToFrame(frame)) {
+    error = QString::fromStdString(decoder_->LastError());
+    if (error.isEmpty()) {
+      error = QStringLiteral("Seek failed");
+    }
+    emit SeekFailed(frame, generation, error);
+    return;
+  }
+
+  DecodedFrame decoded;
+  if (!decoder_->DecodeNextFrame(decoded)) {
+    error = QString::fromStdString(decoder_->LastError());
+    if (error.isEmpty()) {
+      error = QStringLiteral("Decode failed");
+    }
+    emit SeekFailed(frame, generation, error);
+    return;
+  }
+
+  emit FrameReady(frame, generation, decoded.image, decoded.pts_sec);
+}
