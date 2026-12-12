@@ -86,6 +86,18 @@ class MainWindow : public QMainWindow {
   void SyncAudioToFrame(int frame_idx);
   bool ResyncDecoderForPlayback();
   void UpdateSeekStats(const QVariantMap& seek_result);
+  void ScheduleSeek(int frame_idx);
+  void CommitPendingSeek();
+  void CancelPendingSeek();
+  void ShowPendingPosition(int frame_idx);
+  void ShowDecodeIndicator(int frame_idx);
+  void HideDecodeIndicator();
+  // Single source of truth for the pending drag-preview state. Extend this
+  // when another preview state is added, so UpdatePositionLabel() stays in
+  // sync with the feedback shown during a drag.
+  bool HasPendingDragSeek() const {
+    return seek_dragging_ && pending_seek_frame_ >= 0;
+  }
   void EnterFullscreen();
   void ExitFullscreen();
   void UpdateFullscreenFrame();
@@ -128,6 +140,11 @@ class MainWindow : public QMainWindow {
   QStringList recent_files_;
 
   QTimer* player_timer_ = nullptr;
+  // Pending drag target. Focus loss (Alt-Tab or clicking another control)
+  // discards it; only sliderReleased() commits it.
+  int pending_seek_frame_ = -1;
+  bool seek_dragging_ = false;
+  QLabel* decode_indicator_ = nullptr;
   QPushButton* play_btn_ = nullptr;
   QPushButton* stop_btn_ = nullptr;
   QPushButton* prev_frame_btn_ = nullptr;

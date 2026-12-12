@@ -28,6 +28,11 @@ const CachedFrame* FrameCache::Find(int index) {
   return &it->frame;
 }
 
+const CachedFrame* FrameCache::Peek(int index) const {
+  const auto it = entries_.constFind(index);
+  return it == entries_.constEnd() ? nullptr : &it->frame;
+}
+
 void FrameCache::Insert(int index, const QImage& image, double pts_sec) {
   if (image.isNull()) {
     return;
