@@ -938,8 +938,8 @@ void MainWindow::ScheduleSeek(int frame_idx) {
 }
 
 void MainWindow::CommitPendingSeek() {
-  // While the slider is held, only the label/indicator update; decoding now
-  // would freeze the GUI mid-drag.
+  // Defensive: callers clear seek_dragging_ before committing. Keep this
+  // guard so a future call site cannot start a blocking decode mid-drag.
   if (seek_dragging_) {
     return;
   }
@@ -1503,10 +1503,10 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
   }
   if (watched == seek_slider_ && event->type() == QEvent::FocusOut &&
       seek_dragging_) {
-    // sliderReleased() can be lost when the window loses focus; commit the
-    // pending target instead of leaving the label/indicator stuck.
-    seek_dragging_ = false;
-    CommitPendingSeek();
+    // Clicking Stop/Play/Step or losing window focus should discard the
+    // pending drag seek. Committing here would decode synchronously before
+    // the button handler had a chance to cancel it.
+    CancelPendingSeek();
   }
   return QMainWindow::eventFilter(watched, event);
 }

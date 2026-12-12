@@ -795,7 +795,7 @@ TEST(MainWindowTest, CachedFrameDuringDragSkipsDecode) {
 
   EXPECT_TRUE(log->toPlainText().contains("cache"))
       << log->toPlainText().toStdString();
-  EXPECT_FALSE(log->toPlainText().contains("seek"))
+  EXPECT_FALSE(log->toPlainText().contains("seek="))
       << log->toPlainText().toStdString();
 
   QSettings().setValue("perfLogVisible", false);
@@ -810,6 +810,7 @@ TEST(MainWindowTest, StopCancelsPendingDragSeek) {
   MainWindow window;
   window.show();
   QApplication::processEvents();
+  enablePerfLog(window);
 
   ASSERT_TRUE(
       window.LoadFile(QString::fromStdString(data_path("sample_720p.mp4"))));
@@ -818,15 +819,22 @@ TEST(MainWindowTest, StopCancelsPendingDragSeek) {
   auto* slider = window.findChild<QSlider*>();
   ASSERT_NE(slider, nullptr);
   ASSERT_GE(slider->maximum(), 2);
+  auto* log = window.findChild<QPlainTextEdit*>("perfLog");
+  ASSERT_NE(log, nullptr);
   auto* indicator = window.findChild<QLabel*>("decodeIndicator");
   ASSERT_NE(indicator, nullptr);
   QLabel* label = frameLabel(window);
   ASSERT_NE(label, nullptr);
+  log->clear();
 
   ASSERT_TRUE(QMetaObject::invokeMethod(slider, "sliderPressed"));
   slider->setValue(2);
   EXPECT_TRUE(indicator->isVisible());
 
+  // Clicking Stop moves focus off the slider first; that must cancel the
+  // pending seek instead of decoding before the button handler runs.
+  QFocusEvent focus_out(QEvent::FocusOut);
+  QApplication::sendEvent(slider, &focus_out);
   QPushButton* stop = buttonWithText(window, "Stop");
   ASSERT_NE(stop, nullptr);
   stop->click();
@@ -834,9 +842,13 @@ TEST(MainWindowTest, StopCancelsPendingDragSeek) {
 
   EXPECT_FALSE(indicator->isVisible());
   EXPECT_EQ(label->text(), "Frame: 1 / 10");
+  EXPECT_FALSE(log->toPlainText().contains("frame=2"))
+      << log->toPlainText().toStdString();
+
+  QSettings().setValue("perfLogVisible", false);
 }
 
-TEST(MainWindowTest, FocusLossCommitsPendingDragSeek) {
+TEST(MainWindowTest, FocusLossCancelsPendingDragSeek) {
   if (!exists(data_path("sample_720p.mp4"))) {
     GTEST_SKIP() << "MP4 fixture missing";
   }
@@ -869,8 +881,8 @@ TEST(MainWindowTest, FocusLossCommitsPendingDragSeek) {
   QApplication::processEvents();
 
   EXPECT_FALSE(indicator->isVisible());
-  EXPECT_EQ(label->text(), "Frame: 3 / 10");
-  EXPECT_TRUE(log->toPlainText().contains("frame=2"))
+  EXPECT_EQ(label->text(), "Frame: 1 / 10");
+  EXPECT_FALSE(log->toPlainText().contains("frame=2"))
       << log->toPlainText().toStdString();
 
   QSettings().setValue("perfLogVisible", false);
