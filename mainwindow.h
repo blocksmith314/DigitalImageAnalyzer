@@ -68,6 +68,7 @@ class MainWindow : public QMainWindow {
   enum class ProgressMode { kFrames, kTime };
 
   static constexpr int MAX_RECENT_FILES = 10;
+  static constexpr int kSeekDebounceMs = 120;
 
   void SetupUi();
   void BuildNalList();
@@ -86,6 +87,12 @@ class MainWindow : public QMainWindow {
   void SyncAudioToFrame(int frame_idx);
   bool ResyncDecoderForPlayback();
   void UpdateSeekStats(const QVariantMap& seek_result);
+  void ScheduleSeek(int frame_idx);
+  void CommitPendingSeek();
+  void CancelPendingSeek();
+  void ShowPendingPosition(int frame_idx);
+  void ShowDecodeIndicator(int frame_idx);
+  void HideDecodeIndicator();
   void EnterFullscreen();
   void ExitFullscreen();
   void UpdateFullscreenFrame();
@@ -128,6 +135,10 @@ class MainWindow : public QMainWindow {
   QStringList recent_files_;
 
   QTimer* player_timer_ = nullptr;
+  QTimer* seek_debounce_timer_ = nullptr;
+  int pending_seek_frame_ = -1;
+  bool seek_dragging_ = false;
+  QLabel* decode_indicator_ = nullptr;
   QPushButton* play_btn_ = nullptr;
   QPushButton* stop_btn_ = nullptr;
   QPushButton* prev_frame_btn_ = nullptr;

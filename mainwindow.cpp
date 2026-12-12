@@ -182,6 +182,15 @@ void MainWindow::SetupUi() {
   video_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
   video_label_->setMinimumSize(1, 240);
 
+  decode_indicator_ = new QLabel(video_label_);
+  decode_indicator_->setObjectName("decodeIndicator");
+  decode_indicator_->setAttribute(Qt::WA_TransparentForMouseEvents);
+  decode_indicator_->setStyleSheet(
+      "background: rgba(0, 0, 0, 170); color: white; padding: 4px 8px;"
+      "border-radius: 4px;");
+  decode_indicator_->hide();
+  decode_indicator_->move(12, 12);
+
   player_timer_ = new QTimer(this);
   connect(player_timer_, &QTimer::timeout, this, &MainWindow::OnPlayerTick);
   audio_ = new AudioPlayer(this);
@@ -243,6 +252,20 @@ void MainWindow::SetupUi() {
   seek_slider_->setMinimumWidth(60);
   seek_slider_->setRange(0, 0);
   connect(seek_slider_, &QSlider::valueChanged, this, &MainWindow::OnSeek);
+  connect(seek_slider_, &QSlider::sliderPressed, this, [this]() {
+    CancelPendingSeek();
+    seek_dragging_ = true;
+  });
+  connect(seek_slider_, &QSlider::sliderReleased, this, [this]() {
+    seek_dragging_ = false;
+    CommitPendingSeek();
+  });
+
+  seek_debounce_timer_ = new QTimer(this);
+  seek_debounce_timer_->setSingleShot(true);
+  seek_debounce_timer_->setInterval(kSeekDebounceMs);
+  connect(seek_debounce_timer_, &QTimer::timeout, this,
+          &MainWindow::CommitPendingSeek);
 
   frame_info_label_ = new QLabel("Frame: - / -");
   frame_info_label_->setMinimumWidth(80);
@@ -758,6 +781,7 @@ QVariantMap MainWindow::DecodeFrame() {
 }
 
 void MainWindow::StartPlayer() {
+  CancelPendingSeek();
   frame_cache_.Clear();
   decoder_stale_ = false;
   auto& stats = analyzer_.stats();
@@ -813,8 +837,11 @@ void MainWindow::StartPlayer() {
     return;
   }
 
-  seek_slider_->setRange(0, qMax(0, total_frames_ - 1));
-  seek_slider_->setValue(0);
+  {
+    QSignalBlocker blocker(seek_slider_);
+    seek_slider_->setRange(0, qMax(0, total_frames_ - 1));
+    seek_slider_->setValue(0);
+  }
   play_btn_->setEnabled(true);
   stop_btn_->setEnabled(true);
   prev_frame_btn_->setEnabled(true);
@@ -888,6 +915,99 @@ void MainWindow::UpdatePositionLabel() {
                                  .arg(total_frames_));
   if (seek_slider_) {
     seek_slider_->setToolTip(QString());
+  }
+}
+
+void MainWindow::ScheduleSeek(int frame_idx) {
+  pending_seek_frame_ = frame_idx;
+  if (seek_debounce_timer_) {
+    seek_debounce_timer_->start();
+  }
+
+  // While playing, let playback continue; the debounced commit repositions it.
+  if (is_playing_) {
+    return;
+  }
+
+  HideDecodeIndicator();
+  if (frame_cache_.Find(frame_idx)) {
+    // Cached frames are instant; show them without waiting for the timer.
+    ShowFrameAt(frame_idx);
+    UpdatePositionLabel();
+    pending_seek_frame_ = -1;
+    if (seek_debounce_timer_) {
+      seek_debounce_timer_->stop();
+    }
+    return;
+  }
+
+  ShowPendingPosition(frame_idx);
+  ShowDecodeIndicator(frame_idx);
+}
+
+void MainWindow::CommitPendingSeek() {
+  if (seek_debounce_timer_) {
+    seek_debounce_timer_->stop();
+  }
+  const int target = pending_seek_frame_;
+  pending_seek_frame_ = -1;
+  if (target >= 0 && total_frames_ > 0) {
+    ShowFrameAt(target);
+  }
+  HideDecodeIndicator();
+  // Restore the exact position label when the seek was a no-op or failed.
+  UpdatePositionLabel();
+}
+
+void MainWindow::CancelPendingSeek() {
+  if (seek_debounce_timer_) {
+    seek_debounce_timer_->stop();
+  }
+  pending_seek_frame_ = -1;
+  seek_dragging_ = false;
+  HideDecodeIndicator();
+  UpdatePositionLabel();
+}
+
+void MainWindow::ShowPendingPosition(int frame_idx) {
+  if (!frame_info_label_ || total_frames_ <= 0) {
+    return;
+  }
+
+  if (progress_mode_ == ProgressMode::kTime) {
+    double total = duration_sec_;
+    if (total <= 0.0 && frame_rate_ > 0.0) {
+      total = total_frames_ / frame_rate_;
+    }
+    if (total > 0.0 && frame_rate_ > 0.0) {
+      const double approx = (double)frame_idx / frame_rate_;
+      frame_info_label_->setText(
+          QString("%1 / %2  (decoding...)")
+              .arg(FormatDuration(approx), FormatDuration(total)));
+      return;
+    }
+  }
+
+  frame_info_label_->setText(QString("Frame: %1 / %2  (decoding...)")
+                                 .arg(frame_idx + 1)
+                                 .arg(total_frames_));
+}
+
+void MainWindow::ShowDecodeIndicator(int frame_idx) {
+  if (!decode_indicator_) {
+    return;
+  }
+  decode_indicator_->setText(
+      QString("Decoding frame %1...").arg(frame_idx + 1));
+  decode_indicator_->adjustSize();
+  decode_indicator_->move(12, 12);
+  decode_indicator_->show();
+  decode_indicator_->raise();
+}
+
+void MainWindow::HideDecodeIndicator() {
+  if (decode_indicator_) {
+    decode_indicator_->hide();
   }
 }
 
@@ -1068,6 +1188,7 @@ void MainWindow::OnPlayPause() {
   if (total_frames_ == 0) {
     return;
   }
+  CancelPendingSeek();
 
   if (!is_playing_) {
     if (current_frame_index_ >= total_frames_ - 1) {
@@ -1120,6 +1241,7 @@ void MainWindow::OnSpeedChanged(int index) {
 }
 
 void MainWindow::OnStop() {
+  CancelPendingSeek();
   player_timer_->stop();
   is_playing_ = false;
   play_btn_->setText("Play");
@@ -1133,6 +1255,7 @@ void MainWindow::OnStepForward() {
   if (total_frames_ <= 0) {
     return;
   }
+  CancelPendingSeek();
   player_timer_->stop();
   is_playing_ = false;
   play_btn_->setText("Play");
@@ -1147,6 +1270,7 @@ void MainWindow::OnStepBackward() {
   if (total_frames_ <= 0) {
     return;
   }
+  CancelPendingSeek();
   player_timer_->stop();
   is_playing_ = false;
   play_btn_->setText("Play");
@@ -1161,6 +1285,11 @@ void MainWindow::OnSeek(int value) {
   if (total_frames_ <= 0) {
     return;
   }
+  if (seek_dragging_) {
+    ScheduleSeek(value);
+    return;
+  }
+  CancelPendingSeek();
   ShowFrameAt(value);
 }
 
@@ -1247,6 +1376,7 @@ void MainWindow::OnNalSelected(int idx) {
             .arg(perf_timer.elapsed()));
   }
 
+  CancelPendingSeek();
   const int f_idx = nals[(size_t)idx].frame_index;
   if (f_idx >= 0 && f_idx < total_frames_) {
     if (is_playing_) {
