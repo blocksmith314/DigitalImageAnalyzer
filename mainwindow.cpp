@@ -930,7 +930,8 @@ void MainWindow::ScheduleSeek(int frame_idx) {
   pending_seek_frame_ = frame_idx;
   HideDecodeIndicator();
 
-  // Cached frames are instant to show. During playback the cache path would
+  // An exact cached frame is the requested frame, not a preview; show it
+  // immediately and move audio with it. During playback the cache path would
   // fall back to a synchronous decode, so only use it while paused.
   if (!is_playing_ && frame_cache_.Peek(frame_idx)) {
     pending_seek_frame_ = -1;

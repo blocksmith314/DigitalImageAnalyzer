@@ -895,8 +895,17 @@ TEST(MainWindowTest, AsyncSeekKeepsCurrentImageUntilExact) {
 
   ASSERT_TRUE(QMetaObject::invokeMethod(slider, "sliderPressed"));
   slider->setValue(8);
+
+  // While dragging: only the label/overlay change, the image does not.
+  EXPECT_TRUE(indicator->isVisible());
+  EXPECT_TRUE(label->text().contains("decoding"))
+      << label->text().toStdString();
+  EXPECT_EQ(video->pixmap().toImage(), before);
+
   ASSERT_TRUE(QMetaObject::invokeMethod(slider, "sliderReleased"));
 
+  // The async result is queued, not applied synchronously; the image must
+  // still be unchanged immediately after release.
   EXPECT_TRUE(indicator->isVisible());
   EXPECT_TRUE(label->text().contains("decoding"))
       << label->text().toStdString();
