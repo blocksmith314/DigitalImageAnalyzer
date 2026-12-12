@@ -875,7 +875,7 @@ void MainWindow::UpdatePositionLabel() {
   }
   // Keep the pending target visible while dragging; playback ticks would
   // otherwise overwrite it until the user releases the slider.
-  if (seek_dragging_ && pending_seek_frame_ >= 0) {
+  if (HasPendingDragSeek()) {
     return;
   }
   if (total_frames_ <= 0) {
@@ -1503,8 +1503,8 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
   }
   if (watched == seek_slider_ && event->type() == QEvent::FocusOut &&
       seek_dragging_) {
-    // Clicking Stop/Play/Step or losing window focus should discard the
-    // pending drag seek. Committing here would decode synchronously before
+    // Clicking Stop/Play/Step, Alt-Tab, or losing window focus discards the
+    // pending drag target. Committing here would decode synchronously before
     // the button handler had a chance to cancel it.
     CancelPendingSeek();
   }

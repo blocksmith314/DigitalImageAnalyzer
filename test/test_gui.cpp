@@ -753,6 +753,59 @@ TEST(MainWindowTest, SeekDragDoesNotDecodeUntilRelease) {
   QSettings().setValue("perfLogVisible", false);
 }
 
+TEST(MainWindowTest, SeekDragWhilePlayingShowsPendingFeedback) {
+  if (!exists(data_path("sample_720p.mp4"))) {
+    GTEST_SKIP() << "MP4 fixture missing";
+  }
+
+  QSettings().setValue("progressMode", 0);
+  MainWindow window;
+  window.show();
+  QApplication::processEvents();
+
+  ASSERT_TRUE(
+      window.LoadFile(QString::fromStdString(data_path("sample_720p.mp4"))));
+  QApplication::processEvents();
+
+  auto* slider = window.findChild<QSlider*>();
+  ASSERT_NE(slider, nullptr);
+  ASSERT_GE(slider->maximum(), 2);
+  auto* indicator = window.findChild<QLabel*>("decodeIndicator");
+  ASSERT_NE(indicator, nullptr);
+  QLabel* label = frameLabel(window);
+  ASSERT_NE(label, nullptr);
+
+  QPushButton* play = buttonWithText(window, "Play");
+  ASSERT_NE(play, nullptr);
+  play->click();
+  QApplication::processEvents();
+  ASSERT_NE(buttonWithText(window, "Pause"), nullptr);
+
+  ASSERT_TRUE(QMetaObject::invokeMethod(slider, "sliderPressed"));
+  slider->setValue(2);
+
+  EXPECT_TRUE(indicator->isVisible());
+  EXPECT_TRUE(label->text().contains("decoding"))
+      << label->text().toStdString();
+  EXPECT_TRUE(label->text().contains("3 / 10")) << label->text().toStdString();
+
+  // Playback ticks run during the drag; they must not overwrite the pending
+  // target label or hide the overlay.
+  QTest::qWait(120);
+  EXPECT_TRUE(indicator->isVisible());
+  EXPECT_TRUE(label->text().contains("decoding"))
+      << label->text().toStdString();
+
+  ASSERT_TRUE(QMetaObject::invokeMethod(slider, "sliderReleased"));
+  if (QPushButton* pause = buttonWithText(window, "Pause")) {
+    pause->click();
+  }
+  QApplication::processEvents();
+
+  EXPECT_FALSE(indicator->isVisible());
+  EXPECT_EQ(label->text(), "Frame: 3 / 10");
+}
+
 TEST(MainWindowTest, CachedFrameDuringDragSkipsDecode) {
   if (!exists(data_path("sample_720p.mp4"))) {
     GTEST_SKIP() << "MP4 fixture missing";
