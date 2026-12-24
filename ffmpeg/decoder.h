@@ -2,6 +2,7 @@
 #define DIA_FFMPEG_DECODER_H_
 
 #include <QImage>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -34,8 +35,11 @@ class FFmpegDecoder {
   bool DecodeNextFrame(DecodedFrame& out);
   // convert == false only decodes timestamps (used while seeking).
   bool DecodeNextFrame(DecodedFrame& out, bool convert);
-  bool SeekToFrame(int target_index);
-  bool SeekByContainer(int target_index);
+  // Returning true from the optional callback aborts the seek at the next
+  // frame/packet boundary; the decoder position becomes unspecified.
+  using CancelFn = std::function<bool()>;
+  bool SeekToFrame(int target_index, const CancelFn& cancelled = {});
+  bool SeekByContainer(int target_index, const CancelFn& cancelled = {});
   // Seeks back to the first frame without reopening the file, so the raw
   // keyframe index and the container frame index stay valid.
   bool RewindToStart();
@@ -77,7 +81,7 @@ class FFmpegDecoder {
 
  private:
   bool ConvertFrame(const AVFrame* frame, DecodedFrame& out);
-  bool BuildFrameIndex();
+  bool BuildFrameIndex(const CancelFn& cancelled = {});
   // Flushes the codec after a seek and drains frames buffered by threaded
   // decoders so the next decode starts at the new position.
   void FlushAfterSeek();
