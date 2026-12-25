@@ -997,6 +997,7 @@ void MainWindow::RequestSeekTo(int frame_idx, bool resume_after) {
   // An exact cached frame is the requested frame, not a preview; show it
   // immediately and move audio with it.
   if (!was_playing && frame_cache_.Peek(frame_idx)) {
+    HideDecodeIndicator();
     ShowFrameAt(frame_idx);
     return;
   }
