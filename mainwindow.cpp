@@ -89,6 +89,10 @@ MainWindow::MainWindow(QWidget* parent)
 }
 
 MainWindow::~MainWindow() {
+  if (decoder_service_) {
+    // Abort any in-flight seek so Close does not wait for a long decode.
+    decoder_service_->SetLatestGeneration(++seek_generation_);
+  }
   if (decoder_service_ && decode_thread_.isRunning()) {
     QVariantMap ignored;
     QMetaObject::invokeMethod(decoder_service_, "Close",
@@ -960,24 +964,18 @@ void MainWindow::CommitPendingSeek() {
     return;
   }
 
-  // Cached frames are instant while paused and leave the decoder untouched.
-  if (!is_playing_ && frame_cache_.Peek(target)) {
-    ShowFrameAt(target);
-    HideDecodeIndicator();
-    UpdatePositionLabel();
-    return;
-  }
-
-  const bool was_playing = PausePlaybackForSeek();
-  const bool resume_after = was_playing && target < total_frames_ - 1;
-  StartAsyncSeek(target, resume_after);
+  RequestSeekTo(target, /*resume_after=*/true);
 }
 
 void MainWindow::CancelPendingSeek() {
-  // Discard any in-flight async result. The worker may already have moved the
-  // decoder, so force the next display or playback start to resync.
+  // Discard any in-flight async result and abort the worker at its next
+  // frame/packet boundary. The worker may already have moved the decoder, so
+  // force the next display or playback start to resync.
   const bool had_async = async_seek_pending_;
   ++seek_generation_;
+  if (decoder_service_) {
+    decoder_service_->SetLatestGeneration(seek_generation_);
+  }
   pending_seek_frame_ = -1;
   seek_dragging_ = false;
   async_seek_pending_ = false;
@@ -990,6 +988,35 @@ void MainWindow::CancelPendingSeek() {
   UpdatePositionLabel();
 }
 
+void MainWindow::RequestSeekTo(int frame_idx, bool resume_after) {
+  if (total_frames_ <= 0) {
+    return;
+  }
+  frame_idx = qBound(0, frame_idx, total_frames_ - 1);
+  const bool was_playing = is_playing_;
+  // An exact cached frame is the requested frame, not a preview; show it
+  // immediately and move audio with it.
+  if (!was_playing && frame_cache_.Peek(frame_idx)) {
+    HideDecodeIndicator();
+    ShowFrameAt(frame_idx);
+    return;
+  }
+  PausePlaybackForSeek();
+  const bool resume =
+      resume_after && was_playing && frame_idx < total_frames_ - 1;
+  StartAsyncSeek(frame_idx, resume);
+}
+
+int MainWindow::PendingTargetOrCurrent() const {
+  if (seek_dragging_ && pending_seek_frame_ >= 0) {
+    return pending_seek_frame_;
+  }
+  if (async_seek_pending_ && async_seek_frame_ >= 0) {
+    return async_seek_frame_;
+  }
+  return current_frame_index_;
+}
+
 void MainWindow::StartAsyncSeek(int frame_idx, bool resume_after) {
   async_seek_pending_ = true;
   async_seek_frame_ = frame_idx;
@@ -997,6 +1024,9 @@ void MainWindow::StartAsyncSeek(int frame_idx, bool resume_after) {
   // The worker will move the decoder independently of the displayed frame.
   decoder_stale_ = true;
   const quint64 generation = ++seek_generation_;
+  if (decoder_service_) {
+    decoder_service_->SetLatestGeneration(generation);
+  }
 
   ShowPendingPosition(frame_idx);
   ShowDecodeIndicator(frame_idx);
@@ -1377,37 +1407,39 @@ void MainWindow::OnStop() {
   if (audio_) {
     audio_->stop();
   }
-  ShowFrameAt(0);
+  RequestSeekTo(0, false);
 }
 
 void MainWindow::OnStepForward() {
   if (total_frames_ <= 0) {
     return;
   }
-  CancelPendingSeek();
+  const int step = step_spin_ ? step_spin_->value() : 1;
+  const int target = PendingTargetOrCurrent() + step;
   player_timer_->stop();
   is_playing_ = false;
   play_btn_->setText("Play");
   if (audio_) {
     audio_->pause();
   }
-  const int step = step_spin_ ? step_spin_->value() : 1;
-  ShowFrameAt(current_frame_index_ + step);
+  CancelPendingSeek();
+  RequestSeekTo(target, false);
 }
 
 void MainWindow::OnStepBackward() {
   if (total_frames_ <= 0) {
     return;
   }
-  CancelPendingSeek();
+  const int step = step_spin_ ? step_spin_->value() : 1;
+  const int target = PendingTargetOrCurrent() - step;
   player_timer_->stop();
   is_playing_ = false;
   play_btn_->setText("Play");
   if (audio_) {
     audio_->pause();
   }
-  const int step = step_spin_ ? step_spin_->value() : 1;
-  ShowFrameAt(current_frame_index_ - step);
+  CancelPendingSeek();
+  RequestSeekTo(target, false);
 }
 
 void MainWindow::OnSeek(int value) {
@@ -1515,7 +1547,7 @@ void MainWindow::OnNalSelected(int idx) {
     if (is_playing_) {
       StopPlayback();
     }
-    ShowFrameAt(f_idx);
+    RequestSeekTo(f_idx, false);
   }
 }
 

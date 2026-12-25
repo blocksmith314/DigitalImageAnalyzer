@@ -80,13 +80,22 @@ QVariantMap DecoderService::DecodeNext() {
 }
 
 void DecoderService::RequestSeek(int frame, quint64 generation) {
+  const auto cancelled = [this, generation]() {
+    return latest_generation_.load(std::memory_order_relaxed) != generation;
+  };
+  if (cancelled()) {
+    return;
+  }
   if (!decoder_) {
     emit SeekFailed(frame, generation, QStringLiteral("No decoder"));
     return;
   }
 
   QString error;
-  if (!decoder_->SeekToFrame(frame)) {
+  if (!decoder_->SeekToFrame(frame, cancelled)) {
+    if (cancelled()) {
+      return;
+    }
     error = QString::fromStdString(decoder_->LastError());
     if (error.isEmpty()) {
       error = QStringLiteral("Seek failed");
@@ -94,14 +103,23 @@ void DecoderService::RequestSeek(int frame, quint64 generation) {
     emit SeekFailed(frame, generation, error);
     return;
   }
+  if (cancelled()) {
+    return;
+  }
 
   DecodedFrame decoded;
   if (!decoder_->DecodeNextFrame(decoded)) {
+    if (cancelled()) {
+      return;
+    }
     error = QString::fromStdString(decoder_->LastError());
     if (error.isEmpty()) {
       error = QStringLiteral("Decode failed");
     }
     emit SeekFailed(frame, generation, error);
+    return;
+  }
+  if (cancelled()) {
     return;
   }
 

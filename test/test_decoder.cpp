@@ -400,3 +400,26 @@ TEST(DecoderTest, ResetKeepsRawKeyframeIndex) {
   ASSERT_TRUE(decoder.SeekToFrame(22));
   EXPECT_TRUE(decoder.LastSeekStats().used_raw_keyframe);
 }
+
+TEST(DecoderTest, SeekCancelCallbackAbortsForwardDecode) {
+  const std::string path = data_path("sample_720p.mp4");
+  if (!exists(path)) {
+    GTEST_SKIP() << "MP4 fixture missing";
+  }
+
+  FFmpegDecoder decoder;
+  ASSERT_TRUE(decoder.OpenFile(path, CodecType::kH264)) << decoder.LastError();
+
+  DecodedFrame frame;
+  ASSERT_TRUE(decoder.DecodeNextFrame(frame));  // frame 0
+
+  int checks = 0;
+  const auto cancelled = [&checks]() { return ++checks >= 4; };
+  EXPECT_FALSE(decoder.SeekToFrame(8, cancelled));
+  EXPECT_GE(checks, 4);
+
+  // The decoder is still usable at the next undecoded frame (frame 2).
+  ASSERT_TRUE(decoder.SeekToFrame(2));
+  ASSERT_TRUE(decoder.DecodeNextFrame(frame));
+  EXPECT_NEAR(frame.pts_sec, 0.2, 0.02);
+}

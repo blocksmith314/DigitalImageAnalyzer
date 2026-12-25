@@ -366,7 +366,9 @@ TEST(MainWindowTest, StepForwardUsesSpinBoxValue) {
 
   QLabel* label = frameLabel(window);
   ASSERT_NE(label, nullptr);
-  EXPECT_EQ(label->text(), "Frame: 4 / 10");
+  EXPECT_TRUE(label->text().contains("Frame: 4 / 10"))
+      << label->text().toStdString();
+  QTRY_VERIFY_WITH_TIMEOUT(label->text() == "Frame: 4 / 10", 5000);
 
   auto* slider = window.findChild<QSlider*>();
   ASSERT_NE(slider, nullptr);
@@ -1048,7 +1050,7 @@ TEST(MainWindowTest, AsyncSeekUpdatesAudioOnExactFrame) {
   EXPECT_GT(audio->SeekPositionSec(), 0.0);
 }
 
-TEST(MainWindowTest, CancelledAsyncSeekForcesResync) {
+TEST(MainWindowTest, CancelledAsyncSeekResyncsOnPlay) {
   if (!exists(data_path("sample_720p.mp4"))) {
     GTEST_SKIP() << "MP4 fixture missing";
   }
@@ -1082,8 +1084,7 @@ TEST(MainWindowTest, CancelledAsyncSeekForcesResync) {
   ASSERT_FALSE(expected.isNull());
 
   // Reload to clear the cache and display frame 1 by decoding it. The decoder
-  // is now positioned after frame 1 and decoder_stale_ is false. Frame 2 is
-  // not cached, so the step below cannot hide a missing resync.
+  // is now positioned after frame 1 and decoder_stale_ is false.
   ASSERT_TRUE(
       window.LoadFile(QString::fromStdString(data_path("sample_720p.mp4"))));
   QApplication::processEvents();
@@ -1091,28 +1092,83 @@ TEST(MainWindowTest, CancelledAsyncSeekForcesResync) {
   QApplication::processEvents();
   log->clear();
 
-  // Start an async seek, then step before the result arrives. The next
-  // display must resync instead of decoding from the worker's position.
+  QComboBox* speed = nullptr;
+  for (QComboBox* combo : window.findChildren<QComboBox*>()) {
+    if (combo->findText("0.25x") >= 0) {
+      speed = combo;
+      break;
+    }
+  }
+  ASSERT_NE(speed, nullptr);
+  speed->setCurrentIndex(speed->findText("0.25x"));
+
+  // Start an async seek, then press Play before the result arrives.
   ASSERT_TRUE(QMetaObject::invokeMethod(slider, "sliderPressed"));
   slider->setValue(8);
   ASSERT_TRUE(QMetaObject::invokeMethod(slider, "sliderReleased"));
   EXPECT_TRUE(indicator->isVisible());
 
-  QTest::keyClick(&window, Qt::Key_Right);
+  QPushButton* play = buttonWithText(window, "Play");
+  ASSERT_NE(play, nullptr);
+  play->click();
+
+  QTRY_VERIFY_WITH_TIMEOUT(label->text() == "Frame: 3 / 10", 5000);
+  if (QPushButton* pause = buttonWithText(window, "Pause")) {
+    pause->click();
+    QApplication::processEvents();
+  }
+
+  EXPECT_EQ(video->pixmap().toImage(), expected);
+  EXPECT_TRUE(log->toPlainText().contains("resync"))
+      << log->toPlainText().toStdString();
+
+  QSettings().setValue("perfLogVisible", false);
+}
+
+TEST(MainWindowTest, StepAccumulatesPendingTarget) {
+  if (!exists(data_path("sample_720p.mp4"))) {
+    GTEST_SKIP() << "MP4 fixture missing";
+  }
+
+  QSettings().setValue("progressMode", 0);
+  MainWindow window;
+  window.show();
+  QApplication::processEvents();
+  enablePerfLog(window);
+
+  ASSERT_TRUE(
+      window.LoadFile(QString::fromStdString(data_path("sample_720p.mp4"))));
   QApplication::processEvents();
 
-  EXPECT_FALSE(indicator->isVisible());
-  EXPECT_EQ(label->text(), "Frame: 3 / 10");
-  EXPECT_EQ(video->pixmap().toImage(), expected);
+  auto* slider = window.findChild<QSlider*>();
+  ASSERT_NE(slider, nullptr);
+  ASSERT_GE(slider->maximum(), 7);
+  auto* log = window.findChild<QPlainTextEdit*>("perfLog");
+  ASSERT_NE(log, nullptr);
+  auto* indicator = window.findChild<QLabel*>("decodeIndicator");
+  ASSERT_NE(indicator, nullptr);
+  QLabel* label = frameLabel(window);
+  ASSERT_NE(label, nullptr);
+  log->clear();
+
+  ASSERT_TRUE(QMetaObject::invokeMethod(slider, "sliderPressed"));
+  slider->setValue(5);
+  ASSERT_TRUE(QMetaObject::invokeMethod(slider, "sliderReleased"));
+
+  // Both steps are relative to the pending target (5 -> 6 -> 7), not to the
+  // still-displayed frame 0.
+  QTest::keyClick(&window, Qt::Key_Right);
+  QTest::keyClick(&window, Qt::Key_Right);
+
+  EXPECT_TRUE(label->text().contains("Frame: 8 / 10"))
+      << label->text().toStdString();
+  QTRY_VERIFY_WITH_TIMEOUT(
+      label->text() == "Frame: 8 / 10" && !indicator->isVisible(), 5000);
 
   const QString perf_text = log->toPlainText();
-  EXPECT_TRUE(perf_text.contains("seek ")) << perf_text.toStdString();
-  EXPECT_FALSE(perf_text.contains("step ")) << perf_text.toStdString();
-
-  // The stale async result must not replace frame 2 when it arrives.
-  QTest::qWait(150);
-  EXPECT_EQ(label->text(), "Frame: 3 / 10");
-  EXPECT_EQ(video->pixmap().toImage(), expected);
+  EXPECT_TRUE(perf_text.contains("frame=7 total=")) << perf_text.toStdString();
+  EXPECT_FALSE(perf_text.contains("frame=5 total=")) << perf_text.toStdString();
+  EXPECT_FALSE(perf_text.contains("frame=6 total=")) << perf_text.toStdString();
 
   QSettings().setValue("perfLogVisible", false);
 }

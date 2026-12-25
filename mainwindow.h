@@ -92,6 +92,8 @@ class MainWindow : public QMainWindow {
   void ScheduleSeek(int frame_idx);
   void CommitPendingSeek();
   void CancelPendingSeek();
+  void RequestSeekTo(int frame_idx, bool resume_after);
+  int PendingTargetOrCurrent() const;
   void StartAsyncSeek(int frame_idx, bool resume_after);
   bool PausePlaybackForSeek();
   void ShowPendingPosition(int frame_idx);

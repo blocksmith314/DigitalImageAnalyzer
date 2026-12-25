@@ -420,9 +420,12 @@ std::vector<FFmpegDecoder::RawKeyframe> FFmpegDecoder::BuildRawKeyframeIndex(
   return keyframes;
 }
 
-bool FFmpegDecoder::SeekToFrame(int target_index) {
+bool FFmpegDecoder::SeekToFrame(int target_index, const CancelFn& cancelled) {
   last_seek_stats_ = SeekStats();
   if (!impl_ || !impl_->codecCtx || !impl_->fmtCtx) {
+    return false;
+  }
+  if (cancelled && cancelled()) {
     return false;
   }
   if (target_index <= 0) {
@@ -471,7 +474,10 @@ bool FFmpegDecoder::SeekToFrame(int target_index) {
       // only do it when a seek is the likely outcome anyway.
       if (gap <= 0 || gap > kBlindForwardFrames) {
         const auto t0 = std::chrono::steady_clock::now();
-        BuildFrameIndex();
+        BuildFrameIndex(cancelled);
+        if (cancelled && cancelled()) {
+          return false;
+        }
         last_seek_stats_.seek_io_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - t0)
@@ -502,13 +508,19 @@ bool FFmpegDecoder::SeekToFrame(int target_index) {
 
     if (use_seek) {
       seek_attempted = true;
-      if (SeekByContainer(target_index)) {
+      if (SeekByContainer(target_index, cancelled)) {
         return true;
+      }
+      if (cancelled && cancelled()) {
+        return false;
       }
       last_seek_stats_ = SeekStats();
     }
   }
 
+  if (cancelled && cancelled()) {
+    return false;
+  }
   if (seek_attempted || target_index < current_frame_) {
     if (!RewindToStart()) {
       return false;
@@ -521,6 +533,9 @@ bool FFmpegDecoder::SeekToFrame(int target_index) {
   DecodedFrame dummy;
   const auto start_time = std::chrono::steady_clock::now();
   while (current_frame_ < target_index) {
+    if (cancelled && cancelled()) {
+      return false;
+    }
     if (!DecodeNextFrame(dummy, false)) {
       return false;
     }
@@ -576,11 +591,13 @@ bool FFmpegDecoder::HasRawKeyframeIndex() const {
   return impl_ && !impl_->raw_keyframes.empty();
 }
 
-bool FFmpegDecoder::BuildFrameIndex() {
+bool FFmpegDecoder::BuildFrameIndex(const CancelFn& cancelled) {
   if (!impl_ || impl_->is_raw || impl_->video_stream_idx < 0) {
     return false;
   }
-  impl_->frame_index_tried = true;
+  if (cancelled && cancelled()) {
+    return false;
+  }
   AVStream* st = impl_->fmtCtx->streams[impl_->video_stream_idx];
   if (!st) {
     return false;
@@ -597,7 +614,13 @@ bool FFmpegDecoder::BuildFrameIndex() {
 
   std::vector<Impl::FrameEntry> entries;
   AVPacket* pkt = av_packet_alloc();
+  bool aborted = false;
   while (av_read_frame(impl_->fmtCtx, pkt) >= 0) {
+    if (cancelled && cancelled()) {
+      aborted = true;
+      av_packet_unref(pkt);
+      break;
+    }
     if (pkt->stream_index == impl_->video_stream_idx &&
         pkt->pts != AV_NOPTS_VALUE) {
       Impl::FrameEntry entry;
@@ -614,6 +637,12 @@ bool FFmpegDecoder::BuildFrameIndex() {
                 AVSEEK_FLAG_BACKWARD);
   FlushAfterSeek();
 
+  if (aborted) {
+    // Leave frame_index_tried false so a later request retries the scan.
+    return false;
+  }
+
+  impl_->frame_index_tried = true;
   std::sort(entries.begin(), entries.end(),
             [](const Impl::FrameEntry& a, const Impl::FrameEntry& b) {
               return a.pts < b.pts;
@@ -628,8 +657,12 @@ bool FFmpegDecoder::BuildFrameIndex() {
   return !impl_->frame_index.empty();
 }
 
-bool FFmpegDecoder::SeekByContainer(int target_index) {
+bool FFmpegDecoder::SeekByContainer(int target_index,
+                                    const CancelFn& cancelled) {
   if (!impl_ || !impl_->fmtCtx || impl_->video_stream_idx < 0) {
+    return false;
+  }
+  if (cancelled && cancelled()) {
     return false;
   }
   AVStream* st = impl_->fmtCtx->streams[impl_->video_stream_idx];
@@ -638,7 +671,10 @@ bool FFmpegDecoder::SeekByContainer(int target_index) {
   }
 
   if (impl_->frame_index.empty() && !impl_->frame_index_tried) {
-    BuildFrameIndex();
+    BuildFrameIndex(cancelled);
+    if (cancelled && cancelled()) {
+      return false;
+    }
   }
 
   int64_t target_pts = 0;
@@ -662,6 +698,8 @@ bool FFmpegDecoder::SeekByContainer(int target_index) {
   }
 
   FlushAfterSeek();
+  impl_->has_pending = false;
+  impl_->pending = DecodedFrame{};
   current_frame_ = 0;
 
   const auto decode_start = std::chrono::steady_clock::now();
@@ -672,6 +710,9 @@ bool FFmpegDecoder::SeekByContainer(int target_index) {
 
   DecodedFrame f;
   while (DecodeNextFrame(f, false)) {
+    if (cancelled && cancelled()) {
+      return false;
+    }
     last_seek_stats_.frames_decoded++;
     if (f.pts == AV_NOPTS_VALUE) {
       return false;

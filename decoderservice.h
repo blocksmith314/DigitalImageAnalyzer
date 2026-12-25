@@ -6,6 +6,7 @@
 #include <QString>
 #include <QVariantList>
 #include <QVariantMap>
+#include <atomic>
 #include <memory>
 
 #include "decoder.h"
@@ -18,6 +19,12 @@ class DecoderService : public QObject {
  public:
   explicit DecoderService(QObject* parent = nullptr);
   ~DecoderService() override;
+
+  // Thread-safe: called from the GUI thread to make any older RequestSeek
+  // return at its next frame/packet boundary.
+  void SetLatestGeneration(quint64 generation) {
+    latest_generation_.store(generation, std::memory_order_relaxed);
+  }
 
  public slots:
   QVariantMap Open(const QString& path, int codec, QVariantList raw_keyframes);
@@ -36,6 +43,7 @@ class DecoderService : public QObject {
 
  private:
   std::unique_ptr<FFmpegDecoder> decoder_;
+  std::atomic<quint64> latest_generation_{0};
 };
 
 #endif  // DIA_DECODERSERVICE_H_
