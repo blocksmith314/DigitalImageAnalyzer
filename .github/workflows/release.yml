@@ -9,6 +9,8 @@ permissions:
   contents: write
 
 jobs:
+  # Only Apple Silicon macOS is built: Homebrew no longer provides bottles for
+  # Intel macOS, so an Intel job would have to compile Qt/FFmpeg from source.
   macos-arm64:
     runs-on: macos-15
     steps:
@@ -36,34 +38,6 @@ jobs:
         with:
           name: macos-arm64
           path: DigitalImageAnalyzer-macos-arm64.zip
-
-  macos-intel:
-    runs-on: macos-15-intel
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install dependencies
-        run: brew install cmake ninja qt ffmpeg pkg-config
-
-      - name: Configure
-        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TEST=OFF -DCMAKE_PREFIX_PATH="$(brew --prefix)"
-
-      - name: Build
-        run: cmake --build build
-
-      - name: Bundle
-        env:
-          DIA_MIN_MACOS: "15.0"
-          DIA_STRICT_MINOS: "1"
-        run: |
-          chmod +x scripts/bundle_macos.sh
-          scripts/bundle_macos.sh build/DigitalImageAnalyzer.app
-          ditto -c -k --keepParent build/DigitalImageAnalyzer.app DigitalImageAnalyzer-macos-intel.zip
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-intel
-          path: DigitalImageAnalyzer-macos-intel.zip
 
   windows-x64:
     runs-on: windows-latest
@@ -146,7 +120,7 @@ jobs:
           path: DigitalImageAnalyzer-linux-x64.AppImage
 
   release:
-    needs: [macos-arm64, macos-intel, linux-x64, windows-x64]
+    needs: [macos-arm64, linux-x64, windows-x64]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
